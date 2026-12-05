@@ -2,7 +2,7 @@
 
 A VM for Warcraft III's JASS: its bytecode, how it runs, how its state is
 saved and loaded, and the program's file. wc3-run runs a map's script on it
-instead of the game's VM (a map's `[features]` `jass=1`); wc3-build makes
+instead of the game's VM (a map's `[jass] vm=1`); wc3-build makes
 the program of vJASS and Zinc (`wc3_build::bytecode`, the map's
 `war3map.jvm`).
 
