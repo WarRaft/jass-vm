@@ -2,15 +2,23 @@
 //! that waits (a native's sleep) is kept as it is and goes on later. The
 //! game is reached through [`Host`]; nothing here knows Game.dll.
 //!
+//! Registers, not a stack: each function's values are numbered registers,
+//! each of one type ([`Function::regs`]): its parameters, then its locals
+//! (its variables, [`Function::vars`]), then the temporaries the compiler
+//! wants. Each operation names the registers it reads and the one it
+//! writes. A program is run only once [`crate::verify`] has passed it:
+//! every register then holds a value of its type, every index is in its
+//! range, so nothing here panics on a program's doing.
+//!
 //! What it does is the game's interpreter's (Game.dll 1.26a, `Interpret`
 //! at 0x6F45E9D0, its handlers read one by one): integers wrap; reals are
 //! the game's softfloat ([`Reals`]); `==` of reals is a difference under
 //! 0.001, `!=` their bits; an integer or real divided by zero ends the
 //! thread (code 7); a variable read before it's set ends it (code 6);
-//! `not` is "not above zero"; handles held by variables, arrays and
-//! parameters are counted (set: the old one let go, the new one held, if
-//! they differ), and when a function returns only its parameters let go
-//! (the game's leak of locals, kept).
+//! handles held by variables, arrays and parameters are counted (set: the
+//! old one let go, the new one held, if they differ; a temporary isn't a
+//! variable, as the game's registers aren't), and when a function returns
+//! only its parameters let go (the game's leak of locals, kept).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -18,6 +26,12 @@ use std::rc::Rc;
 /// A string's bytes (the game's are bytes, not UTF-8 text); `None` the
 /// null string.
 pub type Str = Option<Rc<[u8]>>;
+
+/// A register of a function.
+pub type Reg = u16;
+
+/// No register: a value not kept (a call's whose value isn't used).
+pub const NONE: Reg = Reg::MAX;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -50,6 +64,16 @@ impl Object {
     pub fn number(&self) -> u32 {
         self.number.get()
     }
+
+    fn new(program: &Program, class: u32, number: u32) -> Object {
+        let c = &program.classes[class as usize];
+        Object {
+            class,
+            fields: RefCell::new(c.fields.iter().map(|t| t.zero()).collect()),
+            arrays: RefCell::new(c.arrays.iter().map(|&t| Array::new(t)).collect()),
+            number: Cell::new(number),
+        }
+    }
 }
 
 /// The same object, not one alike.
@@ -65,17 +89,6 @@ impl std::fmt::Debug for Object {
     }
 }
 
-impl Value {
-    /// The value the game keeps (a register's, a variable's) where a
-    /// change is decided: the same of two means nothing changed.
-    fn raw(&self) -> Option<u32> {
-        match *self {
-            Value::Handle(h) => Some(h),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
     Int,
@@ -84,8 +97,8 @@ pub enum Ty {
     Str,
     Code,
     Handle,
-    /// An instance of a class.
-    Object,
+    /// An instance of the class or of one of its children.
+    Object(u32),
     /// `nothing`.
     Nothing,
 }
@@ -100,9 +113,25 @@ impl Ty {
             Ty::Str => Value::Str(None),
             Ty::Code => Value::Code(None),
             Ty::Handle => Value::Handle(0),
-            Ty::Object => Value::Object(None),
+            Ty::Object(_) => Value::Object(None),
             Ty::Nothing => Value::Unset,
         }
+    }
+
+    /// Whether `v` is a value of this type (an object's class aside), or
+    /// not set yet.
+    pub fn holds(self, v: &Value) -> bool {
+        matches!(
+            (self, v),
+            (_, Value::Unset)
+                | (Ty::Int, Value::Int(_))
+                | (Ty::Real, Value::Real(_))
+                | (Ty::Bool, Value::Bool(_))
+                | (Ty::Str, Value::Str(_))
+                | (Ty::Code, Value::Code(_))
+                | (Ty::Handle, Value::Handle(_))
+                | (Ty::Object(_), Value::Object(_))
+        )
     }
 }
 
@@ -119,25 +148,18 @@ pub enum Cmp {
     Object,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Op {
-    Int(i32),
-    Real(u32),
-    Bool(bool),
-    /// A string of the program's.
-    Str(u32),
-    Zero(Ty),
-    Code(u32),
-    Local(u16),
-    SetLocal(u16),
-    Global(u32),
-    SetGlobal(u32),
-    /// The index on the stack (the value after it for a set).
-    LocalArray(u16),
-    SetLocalArray(u16),
-    GlobalArray(u32),
-    SetGlobalArray(u32),
+/// An operation of one value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Un {
     I2R,
+    NegI,
+    NegR,
+    Not,
+}
+
+/// An operation of two values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bin {
     AddI,
     AddR,
     Concat,
@@ -148,9 +170,6 @@ pub enum Op {
     DivI,
     DivR,
     ModI,
-    NegI,
-    NegR,
-    Not,
     Eq(Cmp),
     Ne(Cmp),
     LtI,
@@ -161,45 +180,66 @@ pub enum Op {
     LeR,
     GtR,
     GeR,
-    Jump(u32),
-    JumpIfFalse(u32),
-    JumpIfTrue(u32),
-    /// `and`: false left on the stack and a jump, else it's dropped.
-    AndJump(u32),
-    /// `or`: true left on the stack and a jump, else it's dropped.
-    OrJump(u32),
-    Call(u32),
-    Native(u32),
-    Pop,
+}
+
+/// An operation: `d` the register written, the others read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op {
+    Int { d: Reg, v: i32 },
+    /// Its bits.
+    Real { d: Reg, v: u32 },
+    Bool { d: Reg, v: bool },
+    /// A string of the program's.
+    Str { d: Reg, s: u32 },
+    /// `null` of the register's type (its zero).
+    Null { d: Reg },
+    Code { d: Reg, f: u32 },
+    Move { d: Reg, s: Reg },
+    Global { d: Reg, g: u32 },
+    SetGlobal { g: u32, s: Reg },
+    GlobalArray { d: Reg, g: u32, i: Reg },
+    SetGlobalArray { g: u32, i: Reg, s: Reg },
+    LocalArray { d: Reg, a: u16, i: Reg },
+    SetLocalArray { a: u16, i: Reg, s: Reg },
+    Unary { op: Un, d: Reg, s: Reg },
+    Binary { op: Bin, d: Reg, a: Reg, b: Reg },
+    Jump { to: u32 },
+    /// To `to` if `c` is true.
+    JumpIf { c: Reg, to: u32 },
+    JumpIfNot { c: Reg, to: u32 },
+    /// Function `f` called with its arguments in `args`, `args + 1` ...,
+    /// its value into `d` (or [`NONE`]).
+    Call { f: u32, args: Reg, d: Reg },
+    Native { n: u32, args: Reg, d: Reg },
+    /// The method in slot `slot` of the table of the class of the object
+    /// in `args` (its own, its parent's ...: a `stub`'s, an interface's),
+    /// called with the object and its arguments after it.
+    CallMethod { slot: u16, args: Reg, d: Reg },
     Return,
-    ReturnValue,
+    ReturnValue { s: Reg },
     /// An object of the class made: its fields zeros, a number of its
     /// family given.
-    New(u32),
-    /// A field of the object on the stack (the value after it for a set).
-    Field(u16),
-    SetField(u16),
-    /// An element of a field array: the object, the index (the value).
-    FieldArray(u16),
-    SetFieldArray(u16),
-    /// The method of the class's table (`slot`) of the object below the
-    /// `args` arguments: the object's class's, its parent's ... (a
-    /// `stub`'s, an interface's).
-    CallMethod { slot: u16, args: u8 },
+    New { d: Reg, class: u32 },
+    Field { d: Reg, o: Reg, i: u16 },
+    SetField { o: Reg, i: u16, s: Reg },
+    /// An element `i` of the field array `a`.
+    FieldArray { d: Reg, o: Reg, a: u16, i: Reg },
+    SetFieldArray { o: Reg, a: u16, i: Reg, s: Reg },
     /// The object's number (0 for null).
-    Number,
-    /// The object of the family with that number (null if none).
-    At(u32),
+    Number { d: Reg, o: Reg },
+    /// The object of the family with number `i` (null if none).
+    At { d: Reg, family: u32, i: Reg },
     /// The object's number given back to its family (destroyed).
-    Release,
+    Release { o: Reg },
     /// The object's class's type number (vJASS's `getType()`).
-    TypeId,
-    /// The object if it's of the class or one of its children, else null.
-    Cast(u32),
-    /// The `code` on the stack run as the game's `ExecuteFunc` runs a
-    /// function (UjAPI's `ExecuteCode`): a thread of its own, by the host
+    TypeId { d: Reg, o: Reg },
+    /// `s` if it's an object of the class or of one of its children, else
+    /// null.
+    Cast { d: Reg, s: Reg, class: u32 },
+    /// The `code` in `c` run as the game's `ExecuteFunc` runs a function
+    /// (UjAPI's `ExecuteCode`): a thread of its own, by the host
     /// ([`Host::execute`]); null: nothing.
-    Execute,
+    Execute { c: Reg },
 }
 
 /// A class (vJASS's struct or interface).
@@ -224,8 +264,12 @@ pub struct Function {
     pub name: String,
     pub params: Vec<Ty>,
     pub returns: Ty,
-    /// Every local's type, the parameters first.
-    pub locals: Vec<Ty>,
+    /// Every register's type: the parameters, the locals, the
+    /// temporaries.
+    pub regs: Vec<Ty>,
+    /// How many registers are variables (the parameters and locals: a
+    /// handle set in one is held).
+    pub vars: u16,
     /// Local arrays' element types.
     pub arrays: Vec<Ty>,
     pub code: Vec<Op>,
@@ -357,6 +401,9 @@ pub enum Fault {
     DivisionByZero { function: String, line: u32 },
     /// A field or method of a null object (code 6 to the game).
     Null { function: String, line: u32 },
+    /// A value not of its register's kind: a program run unverified, or
+    /// a host's native giving another type than it says.
+    Kind { function: String, line: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,15 +423,16 @@ pub enum Outcome {
 struct Frame {
     function: u32,
     pc: u32,
-    locals: Vec<Value>,
+    regs: Vec<Value>,
     arrays: Vec<Array>,
+    /// The caller's register its value goes to ([`NONE`]: none).
+    ret: Reg,
 }
 
-/// A thread: its calls and what they compute.
+/// A thread: its calls.
 #[derive(Debug, Default)]
 pub struct Thread {
     frames: Vec<Frame>,
-    stack: Vec<Value>,
 }
 
 impl Thread {
@@ -418,7 +466,8 @@ fn hold(host: &mut dyn Host, ty: Ty, old: &Value, new: &Value) {
     if ty != Ty::Handle {
         return;
     }
-    let (o, n) = (old.raw().unwrap_or(0), new.raw().unwrap_or(0));
+    let raw = |v: &Value| if let Value::Handle(h) = *v { h } else { 0 };
+    let (o, n) = (raw(old), raw(new));
     if o != n {
         if o != 0 {
             host.handle(o, false);
@@ -436,6 +485,14 @@ fn truth(v: &Value) -> bool {
         Value::Handle(h) => h != 0,
         _ => false,
     }
+}
+
+/// Why an operation can't go on (the thread ends with it).
+enum Why {
+    Unset,
+    Zero,
+    Null,
+    Kind,
 }
 
 impl Vm {
@@ -467,392 +524,407 @@ impl Vm {
     /// held as parameters are.
     pub fn thread(&self, f: u32, args: Vec<Value>, host: &mut dyn Host) -> Thread {
         let mut t = Thread::default();
-        self.enter(&mut t, f, args, host);
+        self.enter(&mut t, f, args, NONE, host);
         t
     }
 
-    fn enter(&self, t: &mut Thread, f: u32, args: Vec<Value>, host: &mut dyn Host) {
+    fn enter(&self, t: &mut Thread, f: u32, args: Vec<Value>, ret: Reg, host: &mut dyn Host) {
         let func = &self.program.functions[f as usize];
-        let mut locals = args;
-        for (v, &ty) in locals.iter().zip(&func.params) {
+        let mut regs = args;
+        for (v, &ty) in regs.iter().zip(&func.params) {
             hold(host, ty, &Value::Handle(0), v);
         }
-        locals.resize(func.locals.len(), Value::Unset);
+        regs.resize(func.regs.len(), Value::Unset);
         let arrays = func.arrays.iter().map(|&ty| Array::new(ty)).collect();
-        t.frames.push(Frame { function: f, pc: 0, locals, arrays });
+        t.frames.push(Frame { function: f, pc: 0, regs, arrays, ret });
+    }
+
+    /// A new object of `class`, numbered in its family.
+    fn new_object(&self, class: u32) -> Rc<Object> {
+        let program = &*self.program;
+        let o = Rc::new(Object::new(program, class, 0));
+        let mut families = self.families.borrow_mut();
+        let f = &mut families[program.classes[class as usize].family as usize];
+        let n = match f.free.pop() {
+            Some(n) => n,
+            None => {
+                f.objects.push(None);
+                f.objects.len() as u32
+            }
+        };
+        f.objects[n as usize - 1] = Some(o.clone());
+        o.number.set(n);
+        o
     }
 
     /// Runs `t` until it ends or waits, at most `limit` operations.
     pub fn run(&self, t: &mut Thread, host: &mut dyn Host, limit: u32) -> Outcome {
-        let program = self.program.clone();
         let mut count = 0u32;
         loop {
             if count >= limit {
                 return Outcome::Limit;
             }
             count += 1;
-            let Some(frame) = t.frames.last_mut() else { return Outcome::Done(Value::Unset) };
-            let func = &program.functions[frame.function as usize];
-            let pc = frame.pc as usize;
-            frame.pc += 1;
-            let op = func.code[pc];
-            let at = || (func.name.clone(), func.lines.get(pc).copied().unwrap_or(0));
-            let fault = |unset: bool| {
-                let (function, line) = at();
-                Outcome::Fault(if unset { Fault::Unset { function, line } } else { Fault::DivisionByZero { function, line } })
-            };
-            let null = || {
-                let (function, line) = at();
-                Outcome::Fault(Fault::Null { function, line })
-            };
-            let s = &mut t.stack;
-            macro_rules! pop {
-                () => {
-                    s.pop().expect("the stack")
-                };
-            }
-            macro_rules! int {
-                () => {
-                    match pop!() {
-                        Value::Int(i) => i,
-                        v => panic!("an integer, not {v:?}"),
-                    }
-                };
-            }
-            macro_rules! object {
-                () => {
-                    match pop!() {
-                        Value::Object(Some(o)) => o,
-                        Value::Object(None) => return null(),
-                        v => panic!("an object, not {v:?}"),
-                    }
-                };
-            }
-            macro_rules! real {
-                () => {
-                    match pop!() {
-                        Value::Real(r) => r,
-                        v => panic!("a real, not {v:?}"),
-                    }
-                };
-            }
-            match op {
-                Op::Int(i) => s.push(Value::Int(i)),
-                Op::Real(r) => s.push(Value::Real(r)),
-                Op::Bool(b) => s.push(Value::Bool(b)),
-                Op::Str(i) => s.push(Value::Str(Some(program.strings[i as usize].clone()))),
-                Op::Zero(ty) => s.push(ty.zero()),
-                Op::Code(f) => s.push(Value::Code(Some(f))),
-                Op::Local(i) => {
-                    let v = frame.locals[i as usize].clone();
-                    if v == Value::Unset {
-                        return fault(true);
-                    }
-                    s.push(v);
-                }
-                Op::SetLocal(i) => {
-                    let v = pop!();
-                    let old = std::mem::replace(&mut frame.locals[i as usize], v.clone());
-                    hold(host, func.locals[i as usize], &old, &v);
-                }
-                Op::Global(g) => {
-                    let v = self.global(g);
-                    if v == Value::Unset {
-                        return fault(true);
-                    }
-                    s.push(v);
-                }
-                Op::SetGlobal(g) => {
-                    let v = pop!();
-                    let old = std::mem::replace(&mut self.globals.borrow_mut()[self.slots[g as usize] as usize], v.clone());
-                    hold(host, program.globals[g as usize].ty, &old, &v);
-                    if old != v {
-                        host.global_changed(self, g, &v);
-                    }
-                }
-                Op::LocalArray(a) => {
-                    let i = int!();
-                    s.push(frame.arrays[a as usize].get(i));
-                }
-                Op::SetLocalArray(a) => {
-                    let v = pop!();
-                    let i = int!();
-                    let array = &mut frame.arrays[a as usize];
-                    let ty = array.ty;
-                    if let Some(old) = array.set(i, v.clone()) {
-                        hold(host, ty, &old, &v);
-                    }
-                }
-                Op::GlobalArray(g) => {
-                    let i = int!();
-                    s.push(self.global_element(g, i));
-                }
-                Op::SetGlobalArray(g) => {
-                    let v = pop!();
-                    let i = int!();
-                    let old = self.arrays.borrow_mut()[self.slots[g as usize] as usize].set(i, v.clone());
-                    if let Some(old) = old {
-                        hold(host, program.globals[g as usize].ty, &old, &v);
-                    }
-                }
-                Op::I2R => {
-                    let i = int!();
-                    s.push(Value::Real((self.reals.from_int)(i as u32)));
-                }
-                Op::AddI | Op::SubI | Op::MulI | Op::DivI | Op::ModI => {
-                    let b = int!();
-                    let a = int!();
-                    let r = match op {
-                        Op::AddI => a.wrapping_add(b),
-                        Op::SubI => a.wrapping_sub(b),
-                        Op::MulI => a.wrapping_mul(b),
-                        Op::DivI if b == 0 => return fault(false),
-                        // i32::MIN / -1: the game's idiv faults (the
-                        // process ends); here it wraps.
-                        Op::DivI => a.wrapping_div(b),
-                        _ if b == 0 => 0,
-                        _ => a.wrapping_rem(b),
-                    };
-                    s.push(Value::Int(r));
-                }
-                Op::AddR | Op::SubR | Op::MulR | Op::DivR => {
-                    let b = real!();
-                    let a = real!();
-                    let r = match op {
-                        Op::AddR => (self.reals.add)(a, b),
-                        Op::SubR => (self.reals.sub)(a, b),
-                        Op::MulR => (self.reals.mul)(a, b),
-                        _ if b & 0x7FFF_FFFF == 0 => return fault(false),
-                        _ => (self.reals.div)(a, b),
-                    };
-                    s.push(Value::Real(r));
-                }
-                Op::Concat => {
-                    let b = pop!();
-                    let a = pop!();
-                    let bytes = |v: &Value| match v {
-                        Value::Str(Some(s)) => s.to_vec(),
-                        _ => Vec::new(),
-                    };
-                    let mut r = bytes(&a);
-                    r.extend(bytes(&b));
-                    s.push(Value::Str(Some(r.into())));
-                }
-                Op::NegI => {
-                    let a = int!();
-                    s.push(Value::Int(a.wrapping_neg()));
-                }
-                Op::NegR => {
-                    let a = real!();
-                    s.push(Value::Real(a ^ 0x8000_0000));
-                }
-                Op::Not => {
-                    let a = pop!();
-                    s.push(Value::Bool(!truth(&a)));
-                }
-                Op::Eq(c) | Op::Ne(c) => {
-                    let b = pop!();
-                    let a = pop!();
-                    let eq = matches!(op, Op::Eq(_));
-                    let r = match (c, &a, &b) {
-                        // ==: a difference under 0.001; !=: the bits.
-                        (Cmp::Real, Value::Real(x), Value::Real(y)) if eq => {
-                            let d = (self.reals.sub)(*x, *y) & 0x7FFF_FFFF;
-                            f32::from_bits(d) < f32::from_bits(0x3A83_126F)
+            match self.step(t, host) {
+                Ok(None) => {}
+                Ok(Some(o)) => return o,
+                Err(why) => {
+                    let (function, line) = match t.frames.last() {
+                        Some(f) => {
+                            let func = &self.program.functions[f.function as usize];
+                            (func.name.clone(), func.lines.get(f.pc.saturating_sub(1) as usize).copied().unwrap_or(0))
                         }
-                        (Cmp::Bool, _, _) => truth(&a) == truth(&b),
-                        _ => a == b,
+                        None => (String::new(), 0),
                     };
-                    s.push(Value::Bool(r == eq));
-                }
-                Op::LtI | Op::LeI | Op::GtI | Op::GeI => {
-                    let b = int!();
-                    let a = int!();
-                    s.push(Value::Bool(match op {
-                        Op::LtI => a < b,
-                        Op::LeI => a <= b,
-                        Op::GtI => a > b,
-                        _ => a >= b,
-                    }));
-                }
-                Op::LtR | Op::LeR | Op::GtR | Op::GeR => {
-                    let b = f32::from_bits(real!());
-                    let a = f32::from_bits(real!());
-                    s.push(Value::Bool(match op {
-                        Op::LtR => a < b,
-                        Op::LeR => a <= b,
-                        Op::GtR => a > b,
-                        _ => a >= b,
-                    }));
-                }
-                Op::Jump(to) => frame.pc = to,
-                Op::JumpIfFalse(to) => {
-                    if !truth(&pop!()) {
-                        frame.pc = to;
-                    }
-                }
-                Op::JumpIfTrue(to) => {
-                    if truth(&pop!()) {
-                        frame.pc = to;
-                    }
-                }
-                Op::AndJump(to) | Op::OrJump(to) => {
-                    let v = truth(s.last().expect("the stack"));
-                    if v == matches!(op, Op::OrJump(_)) {
-                        frame.pc = to;
-                    } else {
-                        s.pop();
-                    }
-                }
-                Op::Pop => {
-                    s.pop();
-                }
-                Op::Call(f) => {
-                    let n = program.functions[f as usize].params.len();
-                    let args = s.split_off(s.len() - n);
-                    self.enter(t, f, args, host);
-                }
-                Op::Native(n) => {
-                    let native = &program.natives[n as usize];
-                    let args = s.split_off(s.len() - native.params.len());
-                    let returns = native.returns;
-                    match host.native(self, n, args) {
-                        Ok(v) => {
-                            if returns != Ty::Nothing {
-                                t.stack.push(v);
-                            }
-                        }
-                        Err(Stop::Sleep(v)) => {
-                            if returns != Ty::Nothing {
-                                t.stack.push(v);
-                            }
-                            return Outcome::Slept;
-                        }
-                        Err(Stop::Abort) => return Outcome::Aborted,
-                    }
-                }
-                Op::Execute => {
-                    if let Value::Code(Some(f)) = pop!()
-                        && let Err(Stop::Abort) = host.execute(self, f)
-                    {
-                        return Outcome::Aborted;
-                    }
-                }
-                Op::New(c) => {
-                    let class = &program.classes[c as usize];
-                    let o = Rc::new(Object {
-                        class: c,
-                        fields: RefCell::new(class.fields.iter().map(|t| t.zero()).collect()),
-                        arrays: RefCell::new(class.arrays.iter().map(|&t| Array::new(t)).collect()),
-                        number: Cell::new(0),
+                    return Outcome::Fault(match why {
+                        Why::Unset => Fault::Unset { function, line },
+                        Why::Zero => Fault::DivisionByZero { function, line },
+                        Why::Null => Fault::Null { function, line },
+                        Why::Kind => Fault::Kind { function, line },
                     });
-                    let mut families = self.families.borrow_mut();
-                    let f = &mut families[class.family as usize];
-                    let n = match f.free.pop() {
-                        Some(n) => n,
-                        None => {
-                            f.objects.push(None);
-                            f.objects.len() as u32
-                        }
-                    };
-                    f.objects[n as usize - 1] = Some(o.clone());
-                    o.number.set(n);
-                    s.push(Value::Object(Some(o)));
                 }
-                Op::Field(i) => {
-                    let o = object!();
-                    let v = o.fields.borrow()[i as usize].clone();
-                    t.stack.push(v);
+            }
+        }
+    }
+
+    /// One operation of `t`: how the run ends, if it does.
+    fn step(&self, t: &mut Thread, host: &mut dyn Host) -> Result<Option<Outcome>, Why> {
+        let program = &*self.program;
+        let Some(frame) = t.frames.last_mut() else { return Ok(Some(Outcome::Done(Value::Unset))) };
+        let func = &program.functions[frame.function as usize];
+        let pc = frame.pc as usize;
+        let Some(&op) = func.code.get(pc) else { return Err(Why::Kind) };
+        frame.pc += 1;
+        let Frame { regs, arrays, pc: frame_pc, .. } = frame;
+        // A register read: set, or the thread ends (code 6).
+        macro_rules! get {
+            ($r:expr) => {
+                match regs.get($r as usize) {
+                    Some(Value::Unset) => return Err(Why::Unset),
+                    Some(v) => v.clone(),
+                    None => return Err(Why::Kind),
                 }
-                Op::SetField(i) => {
-                    let v = pop!();
-                    let o = object!();
-                    let old = std::mem::replace(&mut o.fields.borrow_mut()[i as usize], v.clone());
-                    hold(host, program.classes[o.class as usize].fields[i as usize], &old, &v);
+            };
+        }
+        macro_rules! int {
+            ($r:expr) => {
+                match regs.get($r as usize) {
+                    Some(Value::Int(i)) => *i,
+                    Some(Value::Unset) => return Err(Why::Unset),
+                    _ => return Err(Why::Kind),
                 }
-                Op::FieldArray(a) => {
-                    let i = int!();
-                    let o = object!();
-                    let v = o.arrays.borrow()[a as usize].get(i);
-                    t.stack.push(v);
+            };
+        }
+        macro_rules! real {
+            ($r:expr) => {
+                match regs.get($r as usize) {
+                    Some(Value::Real(r)) => *r,
+                    Some(Value::Unset) => return Err(Why::Unset),
+                    _ => return Err(Why::Kind),
                 }
-                Op::SetFieldArray(a) => {
-                    let v = pop!();
-                    let i = int!();
-                    let o = object!();
-                    let mut arrays = o.arrays.borrow_mut();
-                    let array = &mut arrays[a as usize];
-                    let ty = array.ty;
-                    if let Some(old) = array.set(i, v.clone()) {
-                        hold(host, ty, &old, &v);
+            };
+        }
+        macro_rules! object {
+            ($r:expr) => {
+                match regs.get($r as usize) {
+                    Some(Value::Object(Some(o))) => o.clone(),
+                    Some(Value::Object(None)) => return Err(Why::Null),
+                    Some(Value::Unset) => return Err(Why::Unset),
+                    _ => return Err(Why::Kind),
+                }
+            };
+        }
+        // A register written: a variable's handle held (the old one let
+        // go); no register ([`NONE`]): nothing.
+        macro_rules! put {
+            ($d:expr, $v:expr) => {{
+                let (d, v) = ($d as usize, $v);
+                if d != NONE as usize {
+                    let ty = *func.regs.get(d).ok_or(Why::Kind)?;
+                    if !ty.holds(&v) {
+                        return Err(Why::Kind);
+                    }
+                    let old = std::mem::replace(regs.get_mut(d).ok_or(Why::Kind)?, v);
+                    if d < func.vars as usize {
+                        hold(host, ty, &old, &regs[d]);
                     }
                 }
-                Op::CallMethod { slot, args } => {
-                    let at = s.len() - args as usize - 1;
-                    let f = match &s[at] {
-                        Value::Object(Some(o)) => program.classes[o.class as usize].methods[slot as usize],
-                        Value::Object(None) => return null(),
-                        v => panic!("an object, not {v:?}"),
-                    };
-                    let args = s.split_off(at);
-                    self.enter(t, f, args, host);
+            }};
+        }
+        // The arguments of a call: `n` registers from `args`.
+        macro_rules! args {
+            ($args:expr, $n:expr) => {{
+                let (a, n) = ($args as usize, $n);
+                let mut out = Vec::with_capacity(n);
+                for k in a..a + n {
+                    out.push(get!(k));
                 }
-                Op::Number => {
-                    let n = match pop!() {
-                        Value::Object(Some(o)) => o.number.get(),
-                        _ => 0,
-                    };
-                    s.push(Value::Int(n as i32));
+                out
+            }};
+        }
+        match op {
+            Op::Int { d, v } => put!(d, Value::Int(v)),
+            Op::Real { d, v } => put!(d, Value::Real(v)),
+            Op::Bool { d, v } => put!(d, Value::Bool(v)),
+            Op::Str { d, s } => put!(d, Value::Str(Some(program.strings.get(s as usize).ok_or(Why::Kind)?.clone()))),
+            Op::Null { d } => put!(d, func.regs.get(d as usize).ok_or(Why::Kind)?.zero()),
+            Op::Code { d, f } => put!(d, Value::Code(Some(f))),
+            Op::Move { d, s } => put!(d, get!(s)),
+            Op::Global { d, g } => {
+                let v = self.global(g);
+                if v == Value::Unset {
+                    return Err(Why::Unset);
                 }
-                Op::At(f) => {
-                    let n = int!();
-                    let o = if n > 0 { self.families.borrow()[f as usize].objects.get(n as usize - 1).cloned().flatten() } else { None };
-                    s.push(Value::Object(o));
+                put!(d, v);
+            }
+            Op::SetGlobal { g, s } => {
+                let v = get!(s);
+                let old = std::mem::replace(&mut self.globals.borrow_mut()[self.slots[g as usize] as usize], v.clone());
+                hold(host, program.globals[g as usize].ty, &old, &v);
+                if old != v {
+                    host.global_changed(self, g, &v);
                 }
-                Op::Release => {
-                    let o = object!();
-                    let n = o.number.replace(0);
-                    if n > 0 {
-                        let mut families = self.families.borrow_mut();
-                        let f = &mut families[program.classes[o.class as usize].family as usize];
-                        f.objects[n as usize - 1] = None;
+            }
+            Op::GlobalArray { d, g, i } => {
+                let i = int!(i);
+                put!(d, self.global_element(g, i));
+            }
+            Op::SetGlobalArray { g, i, s } => {
+                let (i, v) = (int!(i), get!(s));
+                let old = self.arrays.borrow_mut()[self.slots[g as usize] as usize].set(i, v.clone());
+                if let Some(old) = old {
+                    hold(host, program.globals[g as usize].ty, &old, &v);
+                }
+            }
+            Op::LocalArray { d, a, i } => {
+                let i = int!(i);
+                let v = arrays.get(a as usize).ok_or(Why::Kind)?.get(i);
+                put!(d, v);
+            }
+            Op::SetLocalArray { a, i, s } => {
+                let (i, v) = (int!(i), get!(s));
+                let array = arrays.get_mut(a as usize).ok_or(Why::Kind)?;
+                let ty = array.ty;
+                if let Some(old) = array.set(i, v.clone()) {
+                    hold(host, ty, &old, &v);
+                }
+            }
+            Op::Unary { op, d, s } => {
+                let v = match op {
+                    Un::I2R => Value::Real((self.reals.from_int)(int!(s) as u32)),
+                    Un::NegI => Value::Int(int!(s).wrapping_neg()),
+                    Un::NegR => Value::Real(real!(s) ^ 0x8000_0000),
+                    Un::Not => Value::Bool(!truth(&get!(s))),
+                };
+                put!(d, v);
+            }
+            Op::Binary { op, d, a, b } => {
+                let v = match op {
+                    Bin::AddI | Bin::SubI | Bin::MulI | Bin::DivI | Bin::ModI => {
+                        let (x, y) = (int!(a), int!(b));
+                        Value::Int(match op {
+                            Bin::AddI => x.wrapping_add(y),
+                            Bin::SubI => x.wrapping_sub(y),
+                            Bin::MulI => x.wrapping_mul(y),
+                            Bin::DivI if y == 0 => return Err(Why::Zero),
+                            // i32::MIN / -1: the game's idiv faults (the
+                            // process ends); here it wraps.
+                            Bin::DivI => x.wrapping_div(y),
+                            _ if y == 0 => 0,
+                            _ => x.wrapping_rem(y),
+                        })
+                    }
+                    Bin::AddR | Bin::SubR | Bin::MulR | Bin::DivR => {
+                        let (x, y) = (real!(a), real!(b));
+                        Value::Real(match op {
+                            Bin::AddR => (self.reals.add)(x, y),
+                            Bin::SubR => (self.reals.sub)(x, y),
+                            Bin::MulR => (self.reals.mul)(x, y),
+                            _ if y & 0x7FFF_FFFF == 0 => return Err(Why::Zero),
+                            _ => (self.reals.div)(x, y),
+                        })
+                    }
+                    Bin::Concat => {
+                        let bytes = |v: Value| match v {
+                            Value::Str(Some(s)) => s.to_vec(),
+                            _ => Vec::new(),
+                        };
+                        let mut r = bytes(get!(a));
+                        r.extend(bytes(get!(b)));
+                        Value::Str(Some(r.into()))
+                    }
+                    Bin::Eq(c) | Bin::Ne(c) => {
+                        let (x, y) = (get!(a), get!(b));
+                        let eq = matches!(op, Bin::Eq(_));
+                        let r = match (c, &x, &y) {
+                            // ==: a difference under 0.001; !=: the bits.
+                            (Cmp::Real, Value::Real(p), Value::Real(q)) if eq => {
+                                let diff = (self.reals.sub)(*p, *q) & 0x7FFF_FFFF;
+                                f32::from_bits(diff) < f32::from_bits(0x3A83_126F)
+                            }
+                            (Cmp::Bool, _, _) => truth(&x) == truth(&y),
+                            _ => x == y,
+                        };
+                        Value::Bool(r == eq)
+                    }
+                    Bin::LtI | Bin::LeI | Bin::GtI | Bin::GeI => {
+                        let (x, y) = (int!(a), int!(b));
+                        Value::Bool(match op {
+                            Bin::LtI => x < y,
+                            Bin::LeI => x <= y,
+                            Bin::GtI => x > y,
+                            _ => x >= y,
+                        })
+                    }
+                    Bin::LtR | Bin::LeR | Bin::GtR | Bin::GeR => {
+                        let (x, y) = (f32::from_bits(real!(a)), f32::from_bits(real!(b)));
+                        Value::Bool(match op {
+                            Bin::LtR => x < y,
+                            Bin::LeR => x <= y,
+                            Bin::GtR => x > y,
+                            _ => x >= y,
+                        })
+                    }
+                };
+                put!(d, v);
+            }
+            Op::Jump { to } => *frame_pc = to,
+            Op::JumpIf { c, to } => {
+                if truth(&get!(c)) {
+                    *frame_pc = to;
+                }
+            }
+            Op::JumpIfNot { c, to } => {
+                if !truth(&get!(c)) {
+                    *frame_pc = to;
+                }
+            }
+            Op::Call { f, args, d } => {
+                let n = program.functions.get(f as usize).ok_or(Why::Kind)?.params.len();
+                let a = args!(args, n);
+                self.enter(t, f, a, d, host);
+            }
+            Op::CallMethod { slot, args, d } => {
+                let o = object!(args);
+                let f = *program.classes[o.class as usize].methods.get(slot as usize).ok_or(Why::Kind)?;
+                let n = program.functions.get(f as usize).ok_or(Why::Kind)?.params.len();
+                let a = args!(args, n);
+                self.enter(t, f, a, d, host);
+            }
+            Op::Native { n, args, d } => {
+                let native = program.natives.get(n as usize).ok_or(Why::Kind)?;
+                let a = args!(args, native.params.len());
+                let returns = native.returns;
+                let (v, out) = match host.native(self, n, a) {
+                    Ok(v) => (v, None),
+                    Err(Stop::Sleep(v)) => (v, Some(Outcome::Slept)),
+                    Err(Stop::Abort) => return Ok(Some(Outcome::Aborted)),
+                };
+                if returns != Ty::Nothing {
+                    put!(d, v);
+                }
+                return Ok(out);
+            }
+            Op::Execute { c } => {
+                if let Value::Code(Some(f)) = get!(c)
+                    && let Err(Stop::Abort) = host.execute(self, f)
+                {
+                    return Ok(Some(Outcome::Aborted));
+                }
+            }
+            Op::New { d, class } => put!(d, Value::Object(Some(self.new_object(class)))),
+            Op::Field { d, o, i } => {
+                let o = object!(o);
+                let v = o.fields.borrow().get(i as usize).cloned().ok_or(Why::Kind)?;
+                put!(d, v);
+            }
+            Op::SetField { o, i, s } => {
+                let (o, v) = (object!(o), get!(s));
+                let ty = *program.classes[o.class as usize].fields.get(i as usize).ok_or(Why::Kind)?;
+                let old = std::mem::replace(o.fields.borrow_mut().get_mut(i as usize).ok_or(Why::Kind)?, v.clone());
+                hold(host, ty, &old, &v);
+            }
+            Op::FieldArray { d, o, a, i } => {
+                let (o, i) = (object!(o), int!(i));
+                let v = o.arrays.borrow().get(a as usize).ok_or(Why::Kind)?.get(i);
+                put!(d, v);
+            }
+            Op::SetFieldArray { o, a, i, s } => {
+                let (o, i, v) = (object!(o), int!(i), get!(s));
+                let mut arrays = o.arrays.borrow_mut();
+                let array = arrays.get_mut(a as usize).ok_or(Why::Kind)?;
+                let ty = array.ty;
+                if let Some(old) = array.set(i, v.clone()) {
+                    hold(host, ty, &old, &v);
+                }
+            }
+            Op::Number { d, o } => {
+                let n = match get!(o) {
+                    Value::Object(Some(o)) => o.number.get(),
+                    _ => 0,
+                };
+                put!(d, Value::Int(n as i32));
+            }
+            Op::At { d, family, i } => {
+                let n = int!(i);
+                let families = self.families.borrow();
+                let f = families.get(family as usize).ok_or(Why::Kind)?;
+                let o = if n > 0 { f.objects.get(n as usize - 1).cloned().flatten() } else { None };
+                drop(families);
+                put!(d, Value::Object(o));
+            }
+            Op::Release { o } => {
+                let o = object!(o);
+                let n = o.number.replace(0);
+                if n > 0 {
+                    let mut families = self.families.borrow_mut();
+                    let f = &mut families[program.classes[o.class as usize].family as usize];
+                    if let Some(x) = f.objects.get_mut(n as usize - 1) {
+                        *x = None;
                         f.free.push(n);
                     }
                 }
-                Op::TypeId => {
-                    let o = object!();
-                    t.stack.push(Value::Int(program.classes[o.class as usize].type_id));
-                }
-                Op::Cast(c) => {
-                    let v = match pop!() {
-                        Value::Object(Some(o)) => {
-                            let mut k = Some(o.class);
-                            while let Some(x) = k.filter(|&x| x != c) {
-                                k = program.classes[x as usize].parent;
-                            }
-                            k.map(|_| o)
+            }
+            Op::TypeId { d, o } => {
+                let o = object!(o);
+                put!(d, Value::Int(program.classes[o.class as usize].type_id));
+            }
+            Op::Cast { d, s, class } => {
+                let v = match get!(s) {
+                    Value::Object(Some(o)) => {
+                        let mut k = Some(o.class);
+                        while let Some(x) = k.filter(|&x| x != class) {
+                            k = program.classes[x as usize].parent;
                         }
-                        _ => None,
-                    };
-                    s.push(Value::Object(v));
+                        k.map(|_| o)
+                    }
+                    _ => None,
+                };
+                put!(d, Value::Object(v));
+            }
+            Op::Return | Op::ReturnValue { .. } => {
+                let v = if let Op::ReturnValue { s } = op { get!(s) } else { Value::Unset };
+                let frame = t.frames.pop().ok_or(Why::Kind)?;
+                // Only the parameters let go (the game's leak of locals).
+                for (p, &ty) in frame.regs.iter().zip(&func.params) {
+                    hold(host, ty, p, &Value::Handle(0));
                 }
-                Op::Return | Op::ReturnValue => {
-                    let v = if op == Op::ReturnValue { pop!() } else { Value::Unset };
-                    let frame = t.frames.pop().expect("a frame");
-                    // Only the parameters let go (the game's leak of
-                    // locals).
-                    for (v, &ty) in frame.locals.iter().zip(&func.params) {
-                        hold(host, ty, v, &Value::Handle(0));
+                let Some(caller) = t.frames.last_mut() else { return Ok(Some(Outcome::Done(v))) };
+                if func.returns != Ty::Nothing && frame.ret != NONE {
+                    let cf = &program.functions[caller.function as usize];
+                    let d = frame.ret as usize;
+                    let ty = *cf.regs.get(d).ok_or(Why::Kind)?;
+                    if !ty.holds(&v) {
+                        return Err(Why::Kind);
                     }
-                    if t.frames.is_empty() {
-                        return Outcome::Done(v);
-                    }
-                    if func.returns != Ty::Nothing {
-                        t.stack.push(v);
+                    let old = std::mem::replace(caller.regs.get_mut(d).ok_or(Why::Kind)?, v);
+                    if d < cf.vars as usize {
+                        hold(host, ty, &old, &caller.regs[d]);
                     }
                 }
             }
         }
+        Ok(None)
     }
 }
 
@@ -862,7 +934,9 @@ impl Vm {
 /// by). Objects go in a table, each once: its class and number, then the
 /// rest (which refers to objects by their place in it), then each
 /// object's fields, so one held in several places, or in itself, comes
-/// back so.
+/// back so. What's read is checked as a program is: each value of its
+/// place's type, each place in the program (a save is a file from
+/// outside too).
 pub mod saved {
     use super::*;
     use std::collections::HashMap;
@@ -942,11 +1016,11 @@ pub mod saved {
             for f in &t.frames {
                 u32(w, f.function);
                 u32(w, f.pc);
-                self.values(w, &f.locals);
+                u32(w, f.ret as u32);
+                self.values(w, &f.regs);
                 u32(w, f.arrays.len() as u32);
                 f.arrays.iter().for_each(|a| self.values(w, &a.elems));
             }
-            self.values(w, &t.stack);
         }
     }
 
@@ -966,37 +1040,74 @@ pub mod saved {
                 5 => Value::Str(Some(r.bytes()?.into())),
                 6 => Value::Handle(r.u32()?),
                 7 => Value::Code(None),
-                8 => Value::Code(Some(r.u32()?)),
+                8 => {
+                    let f = r.u32()?;
+                    if f as usize >= self.program.functions.len() {
+                        return Err("a code of a function the program hasn't".into());
+                    }
+                    Value::Code(Some(f))
+                }
                 9 => Value::Object(None),
                 10 => Value::Object(Some(self.objects.get(r.u32()? as usize).ok_or("an object the save hasn't")?.clone())),
                 t => return Err(format!("a value of kind {t}")),
             })
         }
 
-        fn values(&self, r: &mut Reader) -> Result<Vec<Value>, String> {
-            (0..r.u32()?).map(|_| self.value(r)).collect()
+        /// A value where one of `ty` goes (an object one of its class).
+        fn typed(&self, r: &mut Reader, ty: Ty) -> Result<Value, String> {
+            let v = self.value(r)?;
+            let fits = match (&v, ty) {
+                (Value::Object(Some(o)), Ty::Object(c)) => is_a(self.program, o.class, c),
+                _ => ty.holds(&v),
+            };
+            if fits { Ok(v) } else { Err(format!("a value {v:?} where a {ty:?} goes")) }
+        }
+
+        fn values(&self, r: &mut Reader, ty: impl Fn(usize) -> Option<Ty>) -> Result<Vec<Value>, String> {
+            (0..r.u32()? as usize).map(|i| self.typed(r, ty(i).ok_or("more values saved than places for them")?)).collect()
         }
 
         fn thread(&self, r: &mut Reader) -> Result<Thread, String> {
             let program = self.program;
             let mut frames = Vec::new();
-            for _ in 0..r.u32()? {
+            let n = r.u32()?;
+            for k in 0..n {
                 let function = r.u32()?;
                 let func = program.functions.get(function as usize).ok_or("a function the program hasn't")?;
                 let pc = r.u32()?;
                 if pc as usize >= func.code.len() {
                     return Err(format!("{} has no operation {pc}", func.name));
                 }
-                let locals = self.values(r)?;
-                let n = r.u32()? as usize;
-                if n != func.arrays.len() || locals.len() != func.locals.len() {
-                    return Err(format!("{}'s locals aren't those saved", func.name));
+                let ret = r.u32()?;
+                // Where its value goes: a register of its caller's.
+                let fits = ret == NONE as u32 || (k > 0 && frames.last().is_some_and(|c: &Frame| (ret as usize) < program.functions[c.function as usize].regs.len()));
+                if !fits {
+                    return Err(format!("{}'s value saved going where its caller has no register", func.name));
                 }
-                let arrays = func.arrays.iter().map(|&ty| Ok(Array { elems: self.values(r)?, ty })).collect::<Result<_, String>>()?;
-                frames.push(Frame { function, pc, locals, arrays });
+                let regs = self.values(r, |i| func.regs.get(i).copied())?;
+                let n = r.u32()? as usize;
+                if n != func.arrays.len() || regs.len() != func.regs.len() {
+                    return Err(format!("{}'s registers aren't those saved", func.name));
+                }
+                let arrays = func.arrays.iter().map(|&ty| Ok(Array { elems: self.values(r, |_| Some(ty))?, ty })).collect::<Result<_, String>>()?;
+                frames.push(Frame { function, pc, regs, arrays, ret: ret as Reg });
             }
-            Ok(Thread { frames, stack: self.values(r)? })
+            Ok(Thread { frames })
         }
+    }
+
+    /// Whether class `c` is `p` or one of its children.
+    pub(crate) fn is_a(program: &Program, mut c: u32, p: u32) -> bool {
+        for _ in 0..=program.classes.len() {
+            if c == p {
+                return true;
+            }
+            match program.classes.get(c as usize).and_then(|x| x.parent) {
+                Some(x) => c = x,
+                None => return false,
+            }
+        }
+        false
     }
 
     impl Vm {
@@ -1045,28 +1156,26 @@ pub mod saved {
             let mut l = Loader { program, objects: Vec::new() };
             for _ in 0..r.u32()? {
                 let c = r.u32()?;
-                let class = program.classes.get(c as usize).ok_or("a class the program hasn't")?;
-                l.objects.push(Rc::new(Object {
-                    class: c,
-                    fields: RefCell::new(class.fields.iter().map(|t| t.zero()).collect()),
-                    arrays: RefCell::new(class.arrays.iter().map(|&t| Array::new(t)).collect()),
-                    number: Cell::new(r.u32()?),
-                }));
+                if c as usize >= program.classes.len() {
+                    return Err("an object of a class the program hasn't".into());
+                }
+                l.objects.push(Rc::new(Object::new(program, c, r.u32()?)));
             }
             self.initialized.set(r.u32()? != 0);
-            let globals = l.values(r)?;
-            if globals.len() != self.globals.borrow().len() {
+            let scalars: Vec<Ty> = program.globals.iter().filter(|g| !g.array).map(|g| g.ty).collect();
+            let globals = l.values(r, |i| scalars.get(i).copied())?;
+            if globals.len() != scalars.len() {
                 return Err("the globals aren't those saved".into());
             }
-            *self.globals.borrow_mut() = globals;
             let n = r.u32()? as usize;
+            let mut arrays = Vec::new();
             {
-                let mut arrays = self.arrays.borrow_mut();
-                if n != arrays.len() {
+                let have = self.arrays.borrow();
+                if n != have.len() {
                     return Err("the global arrays aren't those saved".into());
                 }
-                for a in arrays.iter_mut() {
-                    a.elems = l.values(r)?;
+                for a in have.iter() {
+                    arrays.push(Array { elems: l.values(r, |_| Some(a.ty))?, ty: a.ty });
                 }
             }
             let n = r.u32()? as usize;
@@ -1074,19 +1183,40 @@ pub mod saved {
                 return Err("the families aren't those saved".into());
             }
             let mut families = Vec::new();
-            for _ in 0..n {
-                let objects = l.values(r)?.into_iter().map(|v| match v {
-                    Value::Object(o) => Ok(o),
-                    _ => Err("a family's member that isn't an object".to_string()),
-                }).collect::<Result<_, _>>()?;
-                let free = (0..r.u32()?).map(|_| r.u32()).collect::<Result<_, _>>()?;
+            for f in 0..n {
+                let mut objects = Vec::new();
+                for _ in 0..r.u32()? {
+                    match l.value(r)? {
+                        Value::Object(o) if o.as_ref().is_none_or(|o| program.classes[o.class as usize].family as usize == f) => objects.push(o),
+                        _ => return Err("a family's member that isn't one of its objects".into()),
+                    }
+                }
+                let free = (0..r.u32()?).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+                if free.iter().any(|&k| k == 0 || k as usize > objects.len()) {
+                    return Err("a family's number given back that it hasn't".into());
+                }
                 families.push(Family { objects, free });
             }
-            *self.families.borrow_mut() = families;
+            // Each numbered object is its family's of that number, each
+            // family's its own number's.
+            for (f, family) in families.iter().enumerate() {
+                for (k, o) in family.objects.iter().enumerate() {
+                    if o.as_ref().is_some_and(|o| o.number.get() as usize != k + 1) || (o.is_some() && family.free.contains(&(k as u32 + 1))) {
+                        return Err(format!("family {f}'s objects aren't numbered as saved"));
+                    }
+                }
+            }
+            for o in &l.objects {
+                let n = o.number.get() as usize;
+                let family = &families[program.classes[o.class as usize].family as usize];
+                if n > 0 && !family.objects.get(n - 1).is_some_and(|x| x.as_ref().is_some_and(|x| Rc::ptr_eq(x, o))) {
+                    return Err("an object numbered as its family hasn't".into());
+                }
+            }
             let threads = (0..r.u32()?).map(|_| l.thread(r)).collect::<Result<Vec<_>, _>>()?;
             for o in &l.objects {
-                let fields = l.values(r)?;
                 let class = &program.classes[o.class as usize];
+                let fields = l.values(r, |i| class.fields.get(i).copied())?;
                 if fields.len() != class.fields.len() {
                     return Err(format!("{}'s fields aren't those saved", class.name));
                 }
@@ -1095,10 +1225,14 @@ pub mod saved {
                 if n != class.arrays.len() {
                     return Err(format!("{}'s arrays aren't those saved", class.name));
                 }
-                for a in o.arrays.borrow_mut().iter_mut() {
-                    a.elems = l.values(r)?;
+                for (a, &ty) in o.arrays.borrow_mut().iter_mut().zip(&class.arrays) {
+                    a.elems = l.values(r, |_| Some(ty))?;
                 }
             }
+            // All read: the VM's state taken.
+            *self.globals.borrow_mut() = globals;
+            *self.arrays.borrow_mut() = arrays;
+            *self.families.borrow_mut() = families;
             Ok(threads)
         }
     }

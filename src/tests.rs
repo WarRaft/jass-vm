@@ -1,28 +1,14 @@
-use super::compile::{compile, Source};
+//! The VM on programs made by hand (JASS compiled to them is wc3-build's
+//! to test): what it does, what's saved, what the verifier refuses.
+
 use super::vm::*;
 use std::rc::Rc;
-
-const COMMON: &str = r#"
-type agent extends handle
-type unit extends agent
-type timer extends agent
-native Print takes string s returns nothing
-native I2S takes integer i returns string
-native R2I takes real r returns integer
-native CreateUnit takes integer id returns unit
-native Sleep takes real s returns nothing
-native Wait takes nothing returns boolean
-native Each takes code c returns nothing
-native Stop takes nothing returns nothing
-"#;
 
 #[derive(Default)]
 struct Mock {
     printed: Vec<String>,
     held: Vec<(u32, bool)>,
-    next: u32,
-    /// Each: the function run (a callback within a native).
-    each: Option<u32>,
+    executed: Vec<u32>,
 }
 
 impl Host for Mock {
@@ -34,28 +20,19 @@ impl Host for Mock {
                 Value::Unset
             }
             ("I2S", [Value::Int(i)]) => Value::Str(Some(i.to_string().as_bytes().into())),
-            ("R2I", [Value::Real(r)]) => Value::Int(f32::from_bits(*r) as i32),
-            ("CreateUnit", [Value::Int(_)]) => {
-                self.next += 1;
-                Value::Handle(0x100000 + self.next)
-            }
-            ("Sleep", _) => return Err(Stop::Sleep(Value::Unset)),
-            ("Wait", _) => return Err(Stop::Sleep(Value::Bool(true))),
-            ("Each", [Value::Code(Some(f))]) => {
-                self.each = Some(*f);
-                for _ in 0..2 {
-                    let mut t = vm.thread(*f, Vec::new(), self);
-                    assert_eq!(vm.run(&mut t, self, 1000), Outcome::Done(Value::Unset));
-                }
-                Value::Unset
-            }
+            ("Unit", []) => Value::Handle(0x100001),
+            ("Sleep", _) => return Err(Stop::Sleep(Value::Bool(true))),
             ("Stop", _) => return Err(Stop::Abort),
+            ("Liar", _) => Value::Int(1),
             (n, a) => panic!("{n}{a:?}"),
         })
     }
 
-    fn execute(&mut self, _vm: &Vm, _f: u32) -> Result<(), Stop> {
-        unreachable!("JASS has no Execute")
+    fn execute(&mut self, vm: &Vm, f: u32) -> Result<(), Stop> {
+        self.executed.push(f);
+        let mut t = vm.thread(f, Vec::new(), self);
+        vm.run(&mut t, self, 1000);
+        Ok(())
     }
 
     fn handle(&mut self, id: u32, hold: bool) {
@@ -63,302 +40,309 @@ impl Host for Mock {
     }
 }
 
-fn vm(script: &str) -> Vm {
-    let p = compile(&[Source { name: "common.j", text: COMMON.as_bytes() }, Source { name: "war3map.j", text: script.as_bytes() }]).unwrap();
-    Vm::new(Rc::new(p), IEEE)
+const PRINT: u32 = 0;
+const I2S: u32 = 1;
+const UNIT: u32 = 2;
+const SLEEP: u32 = 3;
+const STOP: u32 = 4;
+const LIAR: u32 = 5;
+
+fn natives() -> Vec<Native> {
+    let n = |name: &str, params: Vec<Ty>, returns| Native { name: name.into(), params, returns };
+    vec![
+        n("Print", vec![Ty::Str], Ty::Nothing),
+        n("I2S", vec![Ty::Int], Ty::Str),
+        n("Unit", vec![], Ty::Handle),
+        n("Sleep", vec![], Ty::Bool),
+        n("Stop", vec![], Ty::Nothing),
+        // Says it gives a string, gives an integer.
+        n("Liar", vec![], Ty::Str),
+    ]
 }
 
-/// Runs the globals, then `main`: what it printed and how it ended.
-fn run(script: &str) -> (Mock, Outcome) {
-    let vm = vm(script);
+fn func(name: &str, params: Vec<Ty>, returns: Ty, regs: Vec<Ty>, vars: u16, code: Vec<Op>) -> Function {
+    let lines = (1..=code.len() as u32).collect();
+    Function { name: name.into(), params, returns, regs, vars, arrays: Vec::new(), code, lines }
+}
+
+/// `functions` after an empty init (function 0), with the natives.
+fn program(functions: Vec<Function>) -> Program {
+    let mut p = Program { natives: natives(), ..Default::default() };
+    p.functions.push(func("init", vec![], Ty::Nothing, vec![], 0, vec![Op::Return]));
+    p.functions.extend(functions);
+    p
+}
+
+/// Written, read back (verified), the same.
+fn checked(p: Program) -> Rc<Program> {
+    let bytes = p.write();
+    let q = Program::read(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(q.write(), bytes);
+    Rc::new(q)
+}
+
+/// Function `f` run: what it printed and how it ended.
+fn run(p: Rc<Program>, f: u32) -> (Mock, Outcome) {
+    let vm = Vm::new(p, IEEE);
     let mut host = Mock::default();
-    let mut t = vm.thread(vm.program.init, Vec::new(), &mut host);
-    assert_eq!(vm.run(&mut t, &mut host, 300000), Outcome::Done(Value::Unset));
-    let main = vm.program.function("main").unwrap();
-    let mut t = vm.thread(main, Vec::new(), &mut host);
-    let r = vm.run(&mut t, &mut host, 300000);
+    let mut t = vm.thread(f, Vec::new(), &mut host);
+    let r = vm.run(&mut t, &mut host, 10000);
     (host, r)
 }
 
-fn printed(script: &str) -> Vec<String> {
-    let (h, r) = run(script);
+use Ty::{Bool as B, Handle as H, Int as I, Real as R, Str as S};
+
+/// The integer in `r` printed, through register `t` (a string).
+fn print_int(r: Reg, t: Reg) -> [Op; 2] {
+    [Op::Native { n: I2S, args: r, d: t }, Op::Native { n: PRINT, args: t, d: NONE }]
+}
+
+#[test]
+fn arithmetic_jumps_and_calls() {
+    // fact(n): n <= 1 ? 1 : n * fact(n - 1)
+    let fact = func(
+        "fact",
+        vec![I],
+        I,
+        vec![I, I, B, I],
+        1,
+        vec![
+            Op::Int { d: 1, v: 1 },
+            Op::Binary { op: Bin::LeI, d: 2, a: 0, b: 1 },
+            Op::JumpIfNot { c: 2, to: 4 },
+            Op::ReturnValue { s: 1 },
+            Op::Binary { op: Bin::SubI, d: 3, a: 0, b: 1 },
+            Op::Call { f: 1, args: 3, d: 3 },
+            Op::Binary { op: Bin::MulI, d: 3, a: 0, b: 3 },
+            Op::ReturnValue { s: 3 },
+        ],
+    );
+    let mut code = vec![Op::Int { d: 0, v: 10 }, Op::Call { f: 1, args: 0, d: 0 }];
+    code.extend(print_int(0, 3));
+    code.extend([Op::Int { d: 0, v: i32::MAX }, Op::Int { d: 1, v: 1 }, Op::Binary { op: Bin::AddI, d: 0, a: 0, b: 1 }]);
+    code.extend(print_int(0, 3));
+    code.extend([Op::Int { d: 0, v: -7 }, Op::Int { d: 1, v: 2 }, Op::Binary { op: Bin::DivI, d: 0, a: 0, b: 1 }]);
+    code.extend(print_int(0, 3));
+    // 0.5 + 0.5 == 1.0005 (under 0.001), != by bits.
+    code.extend([
+        Op::Real { d: 2, v: 0.5f32.to_bits() },
+        Op::Binary { op: Bin::AddR, d: 2, a: 2, b: 2 },
+        Op::Real { d: 4, v: 1.0005f32.to_bits() },
+        Op::Binary { op: Bin::Eq(Cmp::Real), d: 5, a: 2, b: 4 },
+        Op::JumpIfNot { c: 5, to: 0 },
+        Op::Binary { op: Bin::Ne(Cmp::Real), d: 5, a: 2, b: 4 },
+        Op::JumpIfNot { c: 5, to: 0 },
+        Op::Str { d: 3, s: 0 },
+        Op::Native { n: PRINT, args: 3, d: NONE },
+        Op::Return,
+    ]);
+    let mut p = program(vec![fact, func("main", vec![], Ty::Nothing, vec![I, I, R, S, R, B], 6, code)]);
+    p.strings.push(b"reals"[..].into());
+    let (h, r) = run(checked(p), 2);
     assert_eq!(r, Outcome::Done(Value::Unset));
-    h.printed
+    assert_eq!(h.printed, ["3628800", "-2147483648", "-3", "reals"]);
 }
 
 #[test]
-fn arithmetic_and_calls() {
-    let p = printed(
-        r#"
-globals
-    integer g = 40
-    real array ra
-endglobals
-function Add takes integer a, integer b returns integer
-    return a + b
-endfunction
-function Fact takes integer n returns integer
-    if n <= 1 then
-        return 1
-    endif
-    return n * Fact(n - 1)
-endfunction
-function main takes nothing returns nothing
-    local integer i = 0
-    local integer s = 0
-    call Print(I2S(Add(g, 2)))
-    call Print(I2S(Fact(10)))
-    loop
-        exitwhen i >= 10
-        set s = s + i
-        set i = i + 1
-    endloop
-    call Print(I2S(s))
-    call Print(I2S(7 / 2) + "," + I2S(-7 / 2) + "," + I2S(2147483647 + 1))
-    set ra[3] = 2
-    call Print(I2S(R2I(ra[3] * 2.5 + ra[4])))
-    call Print(I2S(R2I(5 / 2)) + I2S(R2I(5 / 2.0 * 2)))
-endfunction
-"#,
-    );
-    assert_eq!(p, ["42", "3628800", "45", "3,-3,-2147483648", "5", "25"]);
-}
-
-#[test]
-fn programs_written_and_read() {
-    let script = "function main takes nothing returns nothing\n local integer i = 7\n call Print(I2S(i * 6) + \"!\")\nendfunction\n";
-    let p = compile(&[Source { name: "common.j", text: COMMON.as_bytes() }, Source { name: "war3map.j", text: script.as_bytes() }]).unwrap();
-    let bytes = p.write();
-    let q = Program::read(&bytes).unwrap();
-    assert_eq!(q.write(), bytes);
-    let vm = Vm::new(Rc::new(q), IEEE);
-    let mut host = Mock::default();
-    let mut t = vm.thread(vm.program.function("main").unwrap(), Vec::new(), &mut host);
-    assert_eq!(vm.run(&mut t, &mut host, 1000), Outcome::Done(Value::Unset));
-    assert_eq!(host.printed, ["42!"]);
-    // Not one, another version, cut short: refused.
-    assert!(Program::read(b"JASS").is_err());
-    let mut other = bytes.clone();
-    other[4] = 99;
-    assert!(Program::read(&other).is_err());
-    assert!(Program::read(&bytes[..bytes.len() - 3]).is_err());
-}
-
-#[test]
-fn comparisons_and_logic() {
-    let p = printed(
-        r#"
-function T takes boolean b returns nothing
-    if b then
-        call Print("t")
-    else
-        call Print("f")
-    endif
-endfunction
-function Side takes nothing returns boolean
-    call Print("side")
-    return true
-endfunction
-function main takes nothing returns nothing
-    local string s
-    call T(0.1 + 0.2 == 0.3)
-    call T(1.0 != 1.0005)
-    call T(1.0 == 1.0005)
-    call T(1 == 1.0)
-    call T(false and Side())
-    call T(true or Side())
-    call T(true and Side())
-    call T("a" + "b" == "ab")
-    set s = null
-    call T(s == null)
-    call T(s == "")
-    call T(null == s)
-    call T(not (1 < 2))
-endfunction
-"#,
-    );
-    assert_eq!(p, ["t", "t", "t", "t", "f", "t", "side", "t", "t", "t", "f", "t", "f"]);
-}
-
-#[test]
-fn unset_and_division() {
-    let (h, r) = run("function main takes nothing returns nothing\n local integer i\n call Print(\"a\")\n call Print(I2S(i))\nendfunction\n");
-    assert_eq!(h.printed, ["a"]);
-    assert!(matches!(r, Outcome::Fault(Fault::Unset { line: 4, .. })), "{r:?}");
-    let (_, r) = run("globals\n integer z = 0\nendglobals\nfunction main takes nothing returns nothing\n call Print(I2S(1 / z))\nendfunction\n");
-    assert!(matches!(r, Outcome::Fault(Fault::DivisionByZero { .. })), "{r:?}");
-    let (_, r) = run("function main takes nothing returns nothing\n loop\n endloop\nendfunction\n");
+fn faults_as_the_games() {
+    let main = |regs, code: Vec<Op>| program(vec![func("main", vec![], Ty::Nothing, regs, 2, code)]);
+    // A variable read before it's set: code 6, at its line.
+    let (_, r) = run(checked(main(vec![I, S], vec![Op::Null { d: 1 }, Op::Native { n: I2S, args: 0, d: 1 }, Op::Return])), 1);
+    assert_eq!(r, Outcome::Fault(Fault::Unset { function: "main".into(), line: 2 }));
+    let (_, r) = run(checked(main(vec![I, I], vec![Op::Int { d: 0, v: 1 }, Op::Int { d: 1, v: 0 }, Op::Binary { op: Bin::DivI, d: 0, a: 0, b: 1 }, Op::Return])), 1);
+    assert!(matches!(r, Outcome::Fault(Fault::DivisionByZero { line: 3, .. })), "{r:?}");
+    let (_, r) = run(checked(main(vec![I, I], vec![Op::Jump { to: 0 }])), 1);
     assert_eq!(r, Outcome::Limit);
-    let (h, r) = run("function main takes nothing returns nothing\n call Stop()\n call Print(\"no\")\nendfunction\n");
+    let (h, r) = run(checked(main(vec![I, S], vec![Op::Native { n: STOP, args: 0, d: NONE }, Op::Null { d: 1 }, Op::Return])), 1);
     assert_eq!((h.printed.len(), r), (0, Outcome::Aborted));
+    // A native giving another type than it says: the thread ends, nothing
+    // panics.
+    let (_, r) = run(checked(main(vec![I, S], vec![Op::Native { n: LIAR, args: 0, d: 1 }, Op::Return])), 1);
+    assert!(matches!(r, Outcome::Fault(Fault::Kind { .. })), "{r:?}");
 }
 
 #[test]
-fn sleeping_threads_go_on() {
-    let vm = vm(r#"
-function Inner takes integer n returns integer
-    call Print("before " + I2S(n))
-    call Sleep(1.0)
-    call Print("after " + I2S(n))
-    return n * 2
-endfunction
-function main takes nothing returns nothing
-    local boolean w
-    call Print(I2S(Inner(21)))
-    set w = Wait()
-    if w then
-        call Print("waited")
-    endif
-endfunction
-"#);
-    let mut host = Mock::default();
-    let main = vm.program.function("main").unwrap();
-    let mut t = vm.thread(main, Vec::new(), &mut host);
-    assert_eq!(vm.run(&mut t, &mut host, 300000), Outcome::Slept);
-    assert_eq!(host.printed, ["before 21"]);
-    assert_eq!(vm.run(&mut t, &mut host, 300000), Outcome::Slept);
-    assert_eq!(host.printed, ["before 21", "after 21", "42"]);
-    assert_eq!(vm.run(&mut t, &mut host, 300000), Outcome::Done(Value::Unset));
-    assert_eq!(host.printed.last().unwrap(), "waited");
-}
-
-#[test]
-fn saved_and_loaded_threads_go_on() {
-    let script = r#"
-globals
-    integer g = 1
-    string array names
-endglobals
-function Inner takes integer n returns integer
-    local string s = "x" + I2S(n)
-    call Sleep(1.0)
-    set g = g + n
-    return n * 2
-endfunction
-function main takes nothing returns nothing
-    set names[5] = "five"
-    call Print(I2S(10 + Inner(21)) + " " + I2S(g) + " " + names[5])
-endfunction
-"#;
-    let vm1 = vm(script);
-    let mut host = Mock::default();
-    let mut t = vm1.thread(vm1.program.init, Vec::new(), &mut host);
-    assert_eq!(vm1.run(&mut t, &mut host, 1000), Outcome::Done(Value::Unset));
-    vm1.initialized.set(true);
-    let mut t = vm1.thread(vm1.program.function("main").unwrap(), Vec::new(), &mut host);
-    assert_eq!(vm1.run(&mut t, &mut host, 1000), Outcome::Slept);
-    // Saved as it waits (`10` on the stack, `Inner`'s frame on `main`'s),
-    // loaded into another VM of the same script.
-    let mut w = Vec::new();
-    vm1.save(&[&t], &mut w);
-    let vm2 = vm(script);
-    let mut r = saved::Reader(&w);
-    let mut t = vm2.load(&mut r).unwrap().pop().unwrap();
-    assert!(r.0.is_empty() && vm2.initialized.get());
-    let mut host = Mock::default();
-    assert_eq!(vm2.run(&mut t, &mut host, 1000), Outcome::Done(Value::Unset));
-    assert_eq!(host.printed, ["52 22 five"]);
-}
-
-#[test]
-fn handles_held_as_the_game_holds_them() {
-    let (h, _) = run(r#"
-globals
-    unit g = null
-    unit array ga
-endglobals
-function Take takes unit p returns nothing
-    local unit l = p
-endfunction
-function main takes nothing returns nothing
-    local unit u = CreateUnit(1)
-    set g = u
-    set g = u
-    call Take(u)
-    set ga[2] = u
-    set ga[2] = null
-    set u = null
-endfunction
-"#);
+fn handles_held_by_variables_not_temporaries() {
+    // take(p): local l = p
+    let take = func("take", vec![H], Ty::Nothing, vec![H, H], 2, vec![Op::Move { d: 1, s: 0 }, Op::Return]);
+    // main: u (its one variable) = Unit(); g = u; g = u; take(u) (through
+    // a temporary: not held); ga[2] = u; ga[2] = null; u = null.
+    let main = func(
+        "main",
+        vec![],
+        Ty::Nothing,
+        vec![H, I, H, H],
+        1,
+        vec![
+            Op::Native { n: UNIT, args: 0, d: 0 },
+            Op::SetGlobal { g: 0, s: 0 },
+            Op::SetGlobal { g: 0, s: 0 },
+            Op::Move { d: 2, s: 0 },
+            Op::Call { f: 1, args: 2, d: NONE },
+            Op::Int { d: 1, v: 2 },
+            Op::SetGlobalArray { g: 1, i: 1, s: 0 },
+            Op::Null { d: 3 },
+            Op::SetGlobalArray { g: 1, i: 1, s: 3 },
+            Op::Move { d: 0, s: 3 },
+            Op::Return,
+        ],
+    );
+    let mut p = program(vec![take, main]);
+    p.globals = vec![Global { name: "g".into(), ty: H, array: false }, Global { name: "ga".into(), ty: H, array: true }];
+    let (h, r) = run(checked(p), 2);
+    assert_eq!(r, Outcome::Done(Value::Unset));
     let u = 0x100001;
-    // Held: u, g, Take's p and l; p let go on return, l not (the game's
-    // leak); ga[2] held and let go; u let go.
+    // u, g, take's p and l; p let go on return, l not (the game's leak);
+    // ga[2] held and let go; u let go.
     assert_eq!(h.held, [(u, true), (u, true), (u, true), (u, true), (u, false), (u, true), (u, false), (u, false)]);
 }
 
-#[test]
-fn code_called_back() {
-    let p = printed(
-        r#"
-globals
-    integer n = 0
-endglobals
-function Back takes nothing returns nothing
-    set n = n + 1
-    call Print("back " + I2S(n))
-endfunction
-function main takes nothing returns nothing
-    call Each(function Back)
-    call Print(I2S(n))
-endfunction
-"#,
+/// Classes: `Node` (a field `next`, an array, a method `name` in slot 0),
+/// `Leaf` extending it (its own `name`); `main` function 3.
+fn classes() -> Program {
+    let node = Ty::Object(0);
+    let leaf = Ty::Object(1);
+    let name = |n: &str, of: Ty, s: u32| func(n, vec![of], S, vec![of, S], 1, vec![Op::Str { d: 1, s }, Op::ReturnValue { s: 1 }]);
+    let main = func(
+        "main",
+        vec![],
+        Ty::Nothing,
+        vec![node, node, leaf, I, S, I, node],
+        4,
+        vec![
+            Op::New { d: 0, class: 0 },
+            Op::New { d: 2, class: 1 },
+            Op::Move { d: 1, s: 2 },
+            // Leaf's name, called as Node's.
+            Op::CallMethod { slot: 0, args: 1, d: 4 },
+            Op::Native { n: PRINT, args: 4, d: NONE },
+            Op::SetField { o: 0, i: 0, s: 1 },
+            Op::Field { d: 6, o: 0, i: 0 },
+            Op::Number { d: 3, o: 6 },
+            Op::Native { n: I2S, args: 3, d: 4 },
+            Op::Native { n: PRINT, args: 4, d: NONE },
+            Op::Int { d: 5, v: 3 },
+            Op::SetFieldArray { o: 1, a: 0, i: 5, s: 5 },
+            Op::Native { n: SLEEP, args: 0, d: NONE },
+            Op::Release { o: 0 },
+            Op::New { d: 6, class: 0 },
+            Op::Number { d: 3, o: 6 },
+            Op::Native { n: I2S, args: 3, d: 4 },
+            Op::Native { n: PRINT, args: 4, d: NONE },
+            // Node(2) is the leaf: cast to Leaf, its array's 3rd.
+            Op::Int { d: 3, v: 2 },
+            Op::At { d: 6, family: 0, i: 3 },
+            Op::Cast { d: 2, s: 6, class: 1 },
+            Op::FieldArray { d: 3, o: 2, a: 0, i: 5 },
+            Op::Native { n: I2S, args: 3, d: 4 },
+            Op::Native { n: PRINT, args: 4, d: NONE },
+            // The released object (number 0 now) at its old number: none.
+            Op::Int { d: 3, v: 0 },
+            Op::At { d: 6, family: 0, i: 3 },
+            Op::Field { d: 6, o: 6, i: 0 },
+            Op::Return,
+        ],
     );
-    assert_eq!(p, ["back 1", "back 2", "2"]);
+    let mut p = program(vec![name("Node.name", node, 0), name("Leaf.name", leaf, 1), main]);
+    p.strings = vec![b"node"[..].into(), b"leaf"[..].into()];
+    p.classes = vec![
+        Class { name: "Node".into(), parent: None, family: 0, type_id: 1, fields: vec![node], arrays: vec![I], methods: vec![1] },
+        Class { name: "Leaf".into(), parent: Some(0), family: 0, type_id: 2, fields: vec![node], arrays: vec![I], methods: vec![2] },
+    ];
+    p.families = 1;
+    p
 }
 
 #[test]
-fn strings_keep_their_bytes() {
-    // cp1251 "Привет" and a byte that isn't UTF-8.
-    let mut src = b"function main takes nothing returns nothing\n call Print(\"".to_vec();
-    src.extend([0xCF, 0xF0, 0xE8]);
-    src.extend(b"\")\nendfunction\n");
-    let p = compile(&[Source { name: "common.j", text: COMMON.as_bytes() }, Source { name: "war3map.j", text: &src }]).unwrap();
-    let s = &p.strings[0];
-    assert_eq!(&s[..], &[0xCF, 0xF0, 0xE8]);
+fn objects_saved_as_they_wait_and_loaded() {
+    let p = checked(classes());
+    let vm = Vm::new(p.clone(), IEEE);
+    let mut host = Mock::default();
+    let mut t = vm.thread(3, Vec::new(), &mut host);
+    assert_eq!(vm.run(&mut t, &mut host, 1000), Outcome::Slept);
+    assert_eq!(host.printed, ["leaf", "2"]);
+    let mut w = Vec::new();
+    vm.save(&[&t], &mut w);
+    let vm2 = Vm::new(p.clone(), IEEE);
+    let mut r = saved::Reader(&w);
+    let mut t = vm2.load(&mut r).unwrap().pop().unwrap();
+    assert!(r.0.is_empty());
+    let r = vm2.run(&mut t, &mut host, 1000);
+    // Number 1 given again; the leaf found by its number; a null's field.
+    assert_eq!(host.printed, ["leaf", "2", "1", "3"]);
+    assert!(matches!(r, Outcome::Fault(Fault::Null { .. })), "{r:?}");
+    // A save cut, or not of this program: refused.
+    let vm3 = Vm::new(p, IEEE);
+    assert!(vm3.load(&mut saved::Reader(&w[..w.len() - 2])).is_err());
+    let mut bad = w.clone();
+    bad[4] = 7; // the first object's class
+    assert!(vm3.load(&mut saved::Reader(&bad)).is_err());
 }
 
 #[test]
-fn vjass_refused() {
-    let e = compile(&[Source { name: "common.j", text: COMMON.as_bytes() }, Source { name: "war3map.j", text: b"struct S\nendstruct\n" }]);
-    assert!(e.is_err());
+fn code_executed_and_sleep_values_kept() {
+    let said = func("said", vec![], Ty::Nothing, vec![S], 1, vec![Op::Str { d: 0, s: 0 }, Op::Native { n: PRINT, args: 0, d: NONE }, Op::Return]);
+    let main = func(
+        "main",
+        vec![],
+        Ty::Nothing,
+        vec![Ty::Code, B, S],
+        3,
+        vec![
+            Op::Code { d: 0, f: 1 },
+            Op::Execute { c: 0 },
+            Op::Null { d: 0 },
+            Op::Execute { c: 0 },
+            Op::Native { n: SLEEP, args: 0, d: 1 },
+            Op::JumpIfNot { c: 1, to: 0 },
+            Op::Str { d: 2, s: 1 },
+            Op::Native { n: PRINT, args: 2, d: NONE },
+            Op::Return,
+        ],
+    );
+    let mut p = program(vec![said, main]);
+    p.strings = vec![b"said"[..].into(), b"woke"[..].into()];
+    let vm = Vm::new(checked(p), IEEE);
+    let mut host = Mock::default();
+    let mut t = vm.thread(2, Vec::new(), &mut host);
+    assert_eq!(vm.run(&mut t, &mut host, 1000), Outcome::Slept);
+    assert_eq!((&host.printed[..], &host.executed[..]), (&["said".to_string()][..], &[1][..]));
+    assert_eq!(vm.run(&mut t, &mut host, 1000), Outcome::Done(Value::Unset));
+    assert_eq!(host.printed, ["said", "woke"]);
 }
 
-/// `JASS_SCRIPTS` (a folder with the game's `common.j` and `Blizzard.j`)
-/// and `JASS_MAPS` (`war3map.j` files, `:` between them): each compiled.
-/// An `.ai` among them is compiled as the game compiles AI scripts: after
-/// `common.j` and the folder's `common.ai`.
 #[test]
-fn real_scripts_compile() {
-    let (Ok(dir), Ok(maps)) = (std::env::var("JASS_SCRIPTS"), std::env::var("JASS_MAPS")) else { return };
-    let common = std::fs::read(format!("{dir}/common.j")).unwrap();
-    let blizzard = std::fs::read(format!("{dir}/Blizzard.j")).unwrap();
-    let (mut ok, mut failed) = (0, Vec::new());
-    for map in maps.split(':') {
-        let text = if map.ends_with(".j") || map.to_ascii_lowercase().ends_with(".ai") {
-            std::fs::read(map).unwrap()
-        } else {
-            let Ok(a) = storm_rs::MpqArchive::open(map) else { continue };
-            match a.read_file("war3map.j").or_else(|_| a.read_file("scripts\\war3map.j")) {
-                Ok(t) => t,
-                Err(_) => continue,
-            }
-        };
-        let t = std::time::Instant::now();
-        let p = if map.to_ascii_lowercase().ends_with(".ai") {
-            let ai = std::fs::read(format!("{dir}/common.ai")).unwrap();
-            compile(&[Source { name: "common.j", text: &common }, Source { name: "common.ai", text: &ai }, Source { name: map, text: &text }])
-        } else {
-            compile(&[Source { name: "common.j", text: &common }, Source { name: "Blizzard.j", text: &blizzard }, Source { name: map, text: &text }])
-        };
-        match p {
-            Ok(p) => {
-                ok += 1;
-                eprintln!("{map}: {} functions, {} globals in {:?}", p.functions.len(), p.globals.len(), t.elapsed())
-            }
-            Err(e) => failed.push(e),
-        }
-    }
-    // Refused (the map then runs on the game's VM): Edemium's memory hack
-    // (an array as a value), NewKa's build passing a function as a value.
-    eprintln!("{ok} compiled, refused: {failed:#?}");
+fn the_verifier_refuses() {
+    let refused = |p: Program, why: &str| {
+        let e = Program::read(&p.write()).err().unwrap_or_else(|| panic!("passed: {why}"));
+        assert!(e.contains(why), "{e} (wanted: {why})");
+    };
+    let main = |regs: Vec<Ty>, code| program(vec![func("main", vec![], Ty::Nothing, regs, 0, code)]);
+    refused(main(vec![I], vec![Op::Real { d: 0, v: 0 }, Op::Return]), "a Real into register 0");
+    refused(main(vec![I], vec![Op::Int { d: 1, v: 0 }, Op::Return]), "no register 1");
+    refused(main(vec![I], vec![Op::Int { d: 0, v: 0 }]), "runs off its end");
+    refused(main(vec![I], vec![Op::Jump { to: 5 }]), "no operation 5");
+    refused(main(vec![I], vec![Op::JumpIf { c: 0, to: 0 }, Op::Return]), "not a Bool");
+    refused(main(vec![S], vec![Op::Str { d: 0, s: 0 }, Op::Return]), "no string 0");
+    refused(main(vec![S], vec![Op::Native { n: I2S, args: 0, d: 0 }, Op::Return]), "not a Int");
+    refused(main(vec![I], vec![Op::Native { n: PRINT, args: 0, d: NONE }, Op::Return]), "not a Str");
+    refused(main(vec![S], vec![Op::Native { n: PRINT, args: 0, d: 0 }, Op::Return]), "a value of nothing kept");
+    refused(main(vec![I], vec![Op::Global { d: 0, g: 0 }, Op::Return]), "no global 0");
+    refused(main(vec![I], vec![Op::Field { d: 0, o: 0, i: 0 }, Op::Return]), "not an object");
+    refused(main(vec![I], vec![Op::ReturnValue { s: 0 }]), "a value of a function returning nothing");
+    // A child's method slot not as its parent's.
+    let mut p = classes();
+    p.functions[2].params.push(I);
+    p.functions[2].regs.insert(1, I);
+    refused(p, "isn't as its parent's");
+    let mut p = classes();
+    p.classes[0].parent = Some(1);
+    refused(p, "its own parent");
+    let mut p = classes();
+    p.classes[1].fields = vec![I];
+    refused(p, "aren't its first");
+    // A leaf's array read from a node: the node hasn't it.
+    let mut p = classes();
+    p.functions[3].code[21] = Op::FieldArray { d: 3, o: 6, a: 1, i: 5 };
+    refused(p, "has no array 1");
 }

@@ -2,12 +2,7 @@
 name = "jass-vm"
 version = "0.1.0"
 edition = "2024"
-description = "A VM for JASS: bytecode compiled from the game's JASS (or built from vJASS and Zinc by wc3-build), run with the game behind a host"
+description = "A VM for JASS: register bytecode (wc3-build compiles JASS, vJASS and Zinc to it), verified, run with the game behind a host"
 license = "CC0-1.0"
 
 [dependencies]
-jass-rs = { path = "../jass-rs" }
-
-[dev-dependencies]
-# Real maps' scripts read for the compiler's tests.
-storm-rs = { git = "https://github.com/WarRaft/storm-rs", version = "0.1.0" }

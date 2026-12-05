@@ -38,8 +38,11 @@ the program of vJASS and Zinc (`wc3_build::bytecode`, the map's
 ## Parts
 
 - **`vm`**: values (integer, real as its bits, boolean, string, handle,
-  code, object), the operations, threads (a stack of frames; one waiting
-  goes on where it stopped), and the host (the game: natives, handles held
+  code, object), the operations on registers (each function's: its
+  parameters, its locals, then temporaries; a handle in a parameter or
+  local is held, in a temporary not, as the game's registers aren't),
+  threads (a stack of frames, each its registers; one waiting goes on
+  where it stopped), and the host (the game: natives, handles held
   and let go, globals changed). Reals are the host's (`Reals`: the game's
   softfloat in wc3-run, IEEE in tests). Objects (vJASS's structs) are
   objects of their own: fields and field arrays, a class with its methods'
@@ -50,14 +53,15 @@ the program of vJASS and Zinc (`wc3_build::bytecode`, the map's
 - **`vm::saved`**: a VM's state and its waiting threads as bytes and back:
   every global, array, family and object (each once, in a table, so an
   object held in several places, or in itself, comes back so).
-- **`compile`**: strict JASS (the game's `common.j`, `Blizzard.j`, a
-  map's `war3map.j`, an `.ai`) compiled to bytecode, typed as the game's
-  compiler types it.
 - **`format`**: a program as bytes (`JVM\0`, a version, its parts), read
-  back only of its own version and checked (every index in its range)
-  before it's run.
+  back only of its own version and verified.
+- **`verify`**: the verifier (see the concept): types of registers,
+  fields, globals, arguments; indices; classes a tree, a child's fields
+  and methods its parent's first and alike; no code running off its end.
+  A save read back is checked as well (each value of its place's type,
+  each object numbered as its family has it).
 
-`cargo test` runs the VM on scripts of its own; with the game's scripts
-(`real_scripts_compile`) when they're there.
+`cargo test` runs the VM on programs made by hand, and the verifier on
+ones it refuses; JASS compiled and run is wc3-build's tests'.
 
 Public domain (CC0-1.0).
