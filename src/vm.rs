@@ -196,6 +196,10 @@ pub enum Op {
     TypeId,
     /// The object if it's of the class or one of its children, else null.
     Cast(u32),
+    /// The `code` on the stack run as the game's `ExecuteFunc` runs a
+    /// function (UjAPI's `ExecuteCode`): a thread of its own, by the host
+    /// ([`Host::execute`]); null: nothing.
+    Execute,
 }
 
 /// A class (vJASS's struct or interface).
@@ -332,6 +336,11 @@ pub trait Host {
     /// Native `n` of the program called with `args` (each of its
     /// parameter's type); its value of its type (`Unset` for nothing).
     fn native(&mut self, vm: &Vm, n: u32, args: Vec<Value>) -> Result<Value, Stop>;
+    /// Function `f` (taking nothing) run as `ExecuteFunc` runs it: a
+    /// thread of its own, with its caller's event responses, run till it
+    /// ends or waits (then the caller goes on; it goes on later, as any
+    /// thread waiting). `Err(Abort)` ends the caller.
+    fn execute(&mut self, vm: &Vm, f: u32) -> Result<(), Stop>;
     /// A handle held (`true`) or let go by a variable.
     fn handle(&mut self, id: u32, hold: bool);
     /// A global that isn't an array changed (the game tells it on, for
@@ -720,6 +729,13 @@ impl Vm {
                             return Outcome::Slept;
                         }
                         Err(Stop::Abort) => return Outcome::Aborted,
+                    }
+                }
+                Op::Execute => {
+                    if let Value::Code(Some(f)) = pop!()
+                        && let Err(Stop::Abort) = host.execute(self, f)
+                    {
+                        return Outcome::Aborted;
                     }
                 }
                 Op::New(c) => {

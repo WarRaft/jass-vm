@@ -54,6 +54,10 @@ impl Host for Mock {
         })
     }
 
+    fn execute(&mut self, _vm: &Vm, _f: u32) -> Result<(), Stop> {
+        unreachable!("JASS has no Execute")
+    }
+
     fn handle(&mut self, id: u32, hold: bool) {
         self.held.push((id, hold));
     }

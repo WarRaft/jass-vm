@@ -125,6 +125,7 @@ fn op(w: &mut W, op: &Op) {
         Op::Release => (56, vec![]),
         Op::TypeId => (57, vec![]),
         Op::Cast(v) => (58, vec![v]),
+        Op::Execute => (59, vec![]),
     };
     w.u8(n);
     args.iter().for_each(|&a| w.u32(a));
@@ -334,6 +335,7 @@ impl<'a> R<'a> {
             56 => Op::Release,
             57 => Op::TypeId,
             58 => Op::Cast(a()?),
+            59 => Op::Execute,
             n => return Err(format!("an operation {n}")),
         })
     }
