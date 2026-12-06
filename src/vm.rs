@@ -452,6 +452,12 @@ pub struct Vm {
     slots: Vec<u32>,
     pub initialized: Cell<bool>,
     families: RefCell<Vec<Family>>,
+    /// The game's leak kept (`true`): a function's return lets go of the
+    /// handles its parameters hold, not its locals' (a local left set
+    /// keeps its handle's id from being given again: the game's VM, a
+    /// replay recorded on it). Off (the default): every variable's, the
+    /// local arrays' too.
+    pub leak_locals: Cell<bool>,
 }
 
 /// A family's objects by number (1 on; numbers given back given again,
@@ -508,7 +514,7 @@ impl Vm {
             }
         }
         let families = RefCell::new((0..program.families).map(|_| Family::default()).collect());
-        Vm { program, reals, globals: RefCell::new(values), arrays: RefCell::new(arrays), slots, initialized: Cell::new(false), families }
+        Vm { program, reals, globals: RefCell::new(values), arrays: RefCell::new(arrays), slots, initialized: Cell::new(false), families, leak_locals: Cell::new(false) }
     }
 
     /// A global's value (`Unset` before it's set).
@@ -537,6 +543,37 @@ impl Vm {
         regs.resize(func.regs.len(), Value::Unset);
         let arrays = func.arrays.iter().map(|&ty| Array::new(ty)).collect();
         t.frames.push(Frame { function: f, pc: 0, regs, arrays, ret });
+    }
+
+    /// What a frame's variables hold let go (its function's returned, or
+    /// its thread ended): the parameters', and unless the game's leak is
+    /// kept the locals' and the local arrays' too.
+    fn let_go(&self, frame: &Frame, host: &mut dyn Host) {
+        let func = &self.program.functions[frame.function as usize];
+        let n = if self.leak_locals.get() { func.params.len() } else { func.vars as usize };
+        for (v, &ty) in frame.regs.iter().zip(&func.regs).take(n) {
+            hold(host, ty, v, &Value::Handle(0));
+        }
+        if !self.leak_locals.get() {
+            for a in &frame.arrays {
+                for v in &a.elems {
+                    hold(host, a.ty, v, &Value::Handle(0));
+                }
+            }
+        }
+    }
+
+    /// A thread that won't go on (aborted, a fault, its operations'
+    /// limit; one the game let go): what its frames' variables hold let
+    /// go, the innermost first (none with the game's leak kept).
+    pub fn end(&self, mut t: Thread, host: &mut dyn Host) {
+        // (The game's VM lets go of nothing then.)
+        if self.leak_locals.get() {
+            return;
+        }
+        while let Some(frame) = t.frames.pop() {
+            self.let_go(&frame, host);
+        }
     }
 
     /// A new object of `class`, numbered in its family.
@@ -905,10 +942,7 @@ impl Vm {
             Op::Return | Op::ReturnValue { .. } => {
                 let v = if let Op::ReturnValue { s } = op { get!(s) } else { Value::Unset };
                 let frame = t.frames.pop().ok_or(Why::Kind)?;
-                // Only the parameters let go (the game's leak of locals).
-                for (p, &ty) in frame.regs.iter().zip(&func.params) {
-                    hold(host, ty, p, &Value::Handle(0));
-                }
+                self.let_go(&frame, host);
                 let Some(caller) = t.frames.last_mut() else { return Ok(Some(Outcome::Done(v))) };
                 if func.returns != Ty::Nothing && frame.ret != NONE {
                     let cf = &program.functions[caller.function as usize];

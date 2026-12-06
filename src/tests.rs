@@ -189,12 +189,44 @@ fn handles_held_by_variables_not_temporaries() {
     );
     let mut p = program(vec![take, main]);
     p.globals = vec![Global { name: "g".into(), ty: H, array: false }, Global { name: "ga".into(), ty: H, array: true }];
-    let (h, r) = run(checked(p), 2);
-    assert_eq!(r, Outcome::Done(Value::Unset));
+    let p = checked(p);
     let u = 0x100001;
-    // u, g, take's p and l; p let go on return, l not (the game's leak);
-    // ga[2] held and let go; u let go.
-    assert_eq!(h.held, [(u, true), (u, true), (u, true), (u, true), (u, false), (u, true), (u, false), (u, false)]);
+    for leak in [true, false] {
+        let vm = Vm::new(p.clone(), IEEE);
+        vm.leak_locals.set(leak);
+        let mut h = Mock::default();
+        let mut t = vm.thread(2, Vec::new(), &mut h);
+        assert_eq!(vm.run(&mut t, &mut h, 10000), Outcome::Done(Value::Unset));
+        // u, g, take's p and l; p let go on return, l too unless the
+        // game's leak is kept; ga[2] held and let go; u let go.
+        let take_returns: &[(u32, bool)] = if leak { &[(u, false)] } else { &[(u, false), (u, false)] };
+        let want: Vec<(u32, bool)> = [&[(u, true), (u, true), (u, true), (u, true)][..], take_returns, &[(u, true), (u, false), (u, false)]].concat();
+        assert_eq!(h.held, want, "leak {leak}");
+    }
+}
+
+/// A local array's handles let go on return, and a thread's that won't
+/// go on (`Vm::end`): none of either with the game's leak kept.
+#[test]
+fn locals_let_go_on_return_and_end() {
+    // f: a[1] = Unit(); return. g: l = Unit(); Sleep().
+    let mut f = func("f", vec![], Ty::Nothing, vec![I, H], 0, vec![Op::Native { n: UNIT, args: 0, d: 1 }, Op::Int { d: 0, v: 1 }, Op::SetLocalArray { a: 0, i: 0, s: 1 }, Op::Return]);
+    f.arrays = vec![H];
+    let g = func("g", vec![], Ty::Nothing, vec![H, B], 1, vec![Op::Native { n: UNIT, args: 0, d: 0 }, Op::Native { n: SLEEP, args: 0, d: 1 }, Op::Return]);
+    let p = checked(program(vec![f, g]));
+    let u = 0x100001;
+    for leak in [true, false] {
+        let vm = Vm::new(p.clone(), IEEE);
+        vm.leak_locals.set(leak);
+        let mut h = Mock::default();
+        let mut t = vm.thread(1, Vec::new(), &mut h);
+        assert_eq!(vm.run(&mut t, &mut h, 100), Outcome::Done(Value::Unset));
+        let mut t = vm.thread(2, Vec::new(), &mut h);
+        assert_eq!(vm.run(&mut t, &mut h, 100), Outcome::Slept);
+        vm.end(t, &mut h);
+        let want: &[(u32, bool)] = if leak { &[(u, true), (u, true)] } else { &[(u, true), (u, false), (u, true), (u, false)] };
+        assert_eq!(h.held, want, "leak {leak}");
+    }
 }
 
 /// Classes: `Node` (a field `next`, an array, a method `name` in slot 0),
