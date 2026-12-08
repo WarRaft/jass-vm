@@ -7,7 +7,7 @@
 use crate::vm::{Bin, Class, Cmp, Function, Global, Native, Op, Program, Reg, Ty, Un};
 
 pub const MAGIC: &[u8; 4] = b"JVM\0";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 struct W(Vec<u8>);
 
@@ -169,6 +169,7 @@ impl Program {
             w.u32s(&f.lines);
         }
         w.u32(self.init);
+        w.bytes(&self.script);
         w.0
     }
 
@@ -208,6 +209,7 @@ impl Program {
             p.functions.push(Function { name, params, returns, regs, vars, arrays, code, lines });
         }
         p.init = r.u32()?;
+        p.script = r.bytes()?.to_vec();
         if !r.0.is_empty() {
             return Err("bytes after the program".into());
         }

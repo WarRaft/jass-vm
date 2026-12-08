@@ -55,6 +55,10 @@ the game's VM (`[jass] vm`); wc3-build makes its programs
   family (what it is as an integer; freed numbers reused, the last
   first). A field of a null object is a fault, as is a variable read
   before it's set.
+- **The game's script** (`Program::script`, format version 3): a map
+  built `script=jvm` has no `war3map.j`; its program carries the
+  declarations the game is given in its place (wc3-run hands them over as
+  the map's `war3map.j`). Empty when the map has its own.
 - **`vm::saved`:** every global, array, family and object, each once in a
   table, so shared or self-referencing objects come back so.
 - **Verifier:** types of registers, fields, globals, arguments; indices;

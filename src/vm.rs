@@ -303,6 +303,12 @@ pub struct Program {
     pub classes: Vec<Class>,
     /// How many families the classes make.
     pub families: u32,
+    /// The game's script for a map with this program and no `war3map.j`
+    /// (`[build] script=jvm`): its declarations only (types, natives,
+    /// globals, functions with no bodies), what the game's compiler is
+    /// given where ours runs the map (wc3-run gives it as the map's
+    /// `war3map.j`). Empty: the map has its `war3map.j`.
+    pub script: Vec<u8>,
 }
 
 impl Program {
