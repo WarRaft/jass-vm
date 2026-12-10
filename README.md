@@ -55,7 +55,13 @@ the game's VM (`[jass] vm`); wc3-build makes its programs
   family (what it is as an integer; freed numbers reused, the last
   first). A field of a null object is a fault, as is a variable read
   before it's set.
-- **The game's script** (`Program::script`, format version 3): a map
+- **A debugger's** (format version 4): each function has its file (the
+  build's name of it) and its variables' names; with `Vm::debug` on, the
+  host's `Host::line` is told each statement (an op whose line isn't the
+  last op's of its frame, or a jump back to one), and `Thread::frames`
+  gives each frame's function, line and registers. Waiting there is the
+  host's (wc3-run's `src/jass/debug.rs`).
+- **The game's script** (`Program::script`): a map
   built `script=jvm` has no `war3map.j`; its program carries the
   declarations the game is given in its place (wc3-run hands them over as
   the map's `war3map.j`). Empty when the map has its own.

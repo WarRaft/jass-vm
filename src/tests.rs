@@ -62,7 +62,7 @@ fn natives() -> Vec<Native> {
 
 fn func(name: &str, params: Vec<Ty>, returns: Ty, regs: Vec<Ty>, vars: u16, code: Vec<Op>) -> Function {
     let lines = (1..=code.len() as u32).collect();
-    Function { name: name.into(), params, returns, regs, vars, arrays: Vec::new(), code, lines }
+    Function { name: name.into(), params, returns, regs, vars, arrays: Vec::new(), code, lines, file: String::new(), names: Vec::new() }
 }
 
 /// `functions` after an empty init (function 0), with the natives.
@@ -377,4 +377,59 @@ fn the_verifier_refuses() {
     let mut p = classes();
     p.functions[3].code[21] = Op::FieldArray { d: 3, o: 6, a: 1, i: 5 };
     refused(p, "has no array 1");
+}
+
+/// The lines a debugger is told, with the frames' depth.
+#[derive(Default)]
+struct Lines {
+    told: Vec<(usize, u32)>,
+}
+
+impl Host for Lines {
+    fn native(&mut self, _: &Vm, _: u32, _: Vec<Value>) -> Result<Value, Stop> {
+        Ok(Value::Unset)
+    }
+    fn execute(&mut self, _: &Vm, _: u32) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn handle(&mut self, _: u32, _: bool) {}
+    fn line(&mut self, vm: &Vm, t: &Thread) {
+        let f = t.frames(&vm.program);
+        self.told.push((f.len(), f[0].line));
+    }
+}
+
+#[test]
+fn a_debugger_is_told_each_statement() {
+    // i = 0; loop: i = i + 1; exitwhen not (i < 3): lines 1 2 3 4, the
+    // loop's jump back telling line 2 again.
+    let mut f = func(
+        "count",
+        vec![],
+        Ty::Nothing,
+        vec![I, I, I, B],
+        3,
+        vec![
+            Op::Int { d: 0, v: 0 },
+            Op::Int { d: 1, v: 1 },
+            Op::Int { d: 2, v: 3 },
+            Op::Binary { op: Bin::AddI, d: 0, a: 0, b: 1 },
+            Op::Binary { op: Bin::LtI, d: 3, a: 0, b: 2 },
+            Op::JumpIfNot { c: 3, to: 7 },
+            Op::Jump { to: 3 },
+            Op::Return,
+        ],
+    );
+    f.lines = vec![1, 1, 1, 2, 3, 3, 3, 4];
+    f.file = "src/count.j".into();
+    f.names = vec!["i".into(), "one".into(), "three".into()];
+    let p = checked(program(vec![f]));
+    assert_eq!(p.functions[1].file, "src/count.j");
+    assert_eq!(p.functions[1].names[0], "i");
+    let vm = Vm::new(p, IEEE);
+    vm.debug.set(true);
+    let mut host = Lines::default();
+    let mut t = vm.thread(1, Vec::new(), &mut host);
+    vm.run(&mut t, &mut host, 1000);
+    assert_eq!(host.told.iter().map(|x| x.1).collect::<Vec<_>>(), [1, 2, 3, 2, 3, 2, 3, 4]);
 }

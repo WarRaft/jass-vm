@@ -275,6 +275,11 @@ pub struct Function {
     pub code: Vec<Op>,
     /// Each op's source line (1-based; 0 none).
     pub lines: Vec<u32>,
+    /// The file its lines are of, as the build names it (empty: none).
+    pub file: String,
+    /// Its variables' names (the parameters', then the locals'; as many
+    /// as `vars`, or none): a debugger's.
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -396,6 +401,10 @@ pub trait Host {
     /// A global that isn't an array changed (the game tells it on, for
     /// TriggerRegisterVariableEvent).
     fn global_changed(&mut self, _vm: &Vm, _g: u32, _v: &Value) {}
+    /// With [`Vm::debug`] on: `t` about to run a statement (an op whose
+    /// line isn't the last one's of its frame, or a jump back): a
+    /// debugger's breakpoints and steps. It may wait (the thread with it).
+    fn line(&mut self, _vm: &Vm, _t: &Thread) {}
 }
 
 /// Why a thread ended without its function's value.
@@ -439,11 +448,45 @@ struct Frame {
 #[derive(Debug, Default)]
 pub struct Thread {
     frames: Vec<Frame>,
+    /// The debugger's: where [`Host::line`] was last told (frames, the
+    /// function, the op).
+    told: Cell<(usize, u32, u32)>,
+}
+
+/// A frame of a thread, for a debugger: its function, the op it's at, its
+/// line, its registers (its variables first).
+#[derive(Debug)]
+pub struct FrameView<'a> {
+    pub function: u32,
+    pub pc: u32,
+    pub line: u32,
+    pub regs: &'a [Value],
 }
 
 impl Thread {
     pub fn function(&self) -> Option<u32> {
         self.frames.first().map(|f| f.function)
+    }
+
+    /// Its frames, the innermost first.
+    pub fn frames<'a>(&'a self, program: &Program) -> Vec<FrameView<'a>> {
+        let top = self.frames.len();
+        self.frames
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, f)| {
+                // The innermost at the op about to run; the callers at their call.
+                let at = if i + 1 == top { f.pc } else { f.pc.saturating_sub(1) };
+                let line = program.functions.get(f.function as usize).and_then(|func| func.lines.get(at as usize)).copied().unwrap_or(0);
+                FrameView { function: f.function, pc: at, line, regs: &f.regs }
+            })
+            .collect()
+    }
+
+    /// How many frames it has.
+    pub fn depth(&self) -> usize {
+        self.frames.len()
     }
 }
 
@@ -464,6 +507,8 @@ pub struct Vm {
     /// replay recorded on it). Off (the default): every variable's, the
     /// local arrays' too.
     pub leak_locals: Cell<bool>,
+    /// A debugger's: [`Host::line`] told each statement.
+    pub debug: Cell<bool>,
 }
 
 /// A family's objects by number (1 on; numbers given back given again,
@@ -520,7 +565,7 @@ impl Vm {
             }
         }
         let families = RefCell::new((0..program.families).map(|_| Family::default()).collect());
-        Vm { program, reals, globals: RefCell::new(values), arrays: RefCell::new(arrays), slots, initialized: Cell::new(false), families, leak_locals: Cell::new(false) }
+        Vm { program, reals, globals: RefCell::new(values), arrays: RefCell::new(arrays), slots, initialized: Cell::new(false), families, leak_locals: Cell::new(false), debug: Cell::new(false) }
     }
 
     /// A global's value (`Unset` before it's set).
@@ -608,6 +653,9 @@ impl Vm {
                 return Outcome::Limit;
             }
             count += 1;
+            if self.debug.get() {
+                self.tell(t, host);
+            }
             match self.step(t, host) {
                 Ok(None) => {}
                 Ok(Some(o)) => return o,
@@ -628,6 +676,20 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// [`Host::line`] where `t` starts a statement.
+    fn tell(&self, t: &mut Thread, host: &mut dyn Host) {
+        let Some(f) = t.frames.last() else { return };
+        let Some(func) = self.program.functions.get(f.function as usize) else { return };
+        let line = func.lines.get(f.pc as usize).copied().unwrap_or(0);
+        let (depth, function, pc) = t.told.get();
+        let last = if depth == t.frames.len() && function == f.function { func.lines.get(pc as usize).copied() } else { None };
+        t.told.set((t.frames.len(), f.function, f.pc));
+        if line == 0 || (last == Some(line) && f.pc > pc) {
+            return;
+        }
+        host.line(self, t);
     }
 
     /// One operation of `t`: how the run ends, if it does.
@@ -1132,7 +1194,7 @@ pub mod saved {
                 let arrays = func.arrays.iter().map(|&ty| Ok(Array { elems: self.values(r, |_| Some(ty))?, ty })).collect::<Result<_, String>>()?;
                 frames.push(Frame { function, pc, regs, arrays, ret: ret as Reg });
             }
-            Ok(Thread { frames })
+            Ok(Thread { frames, ..Default::default() })
         }
     }
 
