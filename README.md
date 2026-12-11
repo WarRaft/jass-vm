@@ -42,6 +42,21 @@ the game's VM (`[jass] vm`); wc3-build makes its programs
   register's. A save read back is checked too.
 - **Version 0:** the format changes as needed (maps are rebuilt); another
   version is refused.
+- **Our own objects for our own rendering (decided 2026-12-11, planned).**
+  New types for new mapmakers (text in the world, bolts, UI: inventories,
+  windows), drawn by wc3-run's renderer. The game's types (`texttag`,
+  `lightning` ...) and how they behave are never touched: compatibility.
+  Ours don't extend `handle`: their ids are the VM's own pool, so making
+  one never moves the game's handle count, and one may be made for one
+  player alone (`if GetLocalPlayer() == p`: an inventory is each player's
+  own; made for all and shown to some would be 12 copies or placing by
+  `GetLocalPlayer`). The rule is the game's, the mapmaker's to keep:
+  **nothing asynchronous may decide what's synchronous**. Nothing enforces
+  it; their getters are tagged `@async` (the hover says their result may
+  differ between players). Their natives are tagged `@vm` (jass-vm only:
+  a build with `vm=0` that calls one is an error), declared and
+  documented in our declarations (warraft.org's base), next to UjAPI's,
+  which keep UjAPI's names and signatures.
 
 ## Reference
 
