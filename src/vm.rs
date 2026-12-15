@@ -577,6 +577,12 @@ impl Vm {
         self.arrays.borrow()[self.slots[g as usize] as usize].get(i)
     }
 
+    /// How many elements of global array `g` were ever set past (the
+    /// last set index + 1): those after it are its type's zero.
+    pub fn global_len(&self, g: u32) -> usize {
+        self.arrays.borrow()[self.slots[g as usize] as usize].elems.len()
+    }
+
     /// A thread to call function `f` with `args` (its parameters' types),
     /// held as parameters are.
     pub fn thread(&self, f: u32, args: Vec<Value>, host: &mut dyn Host) -> Thread {
