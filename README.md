@@ -68,8 +68,11 @@ the game's VM (`[jass] vm`); wc3-build makes its programs
 - **Objects** (vJASS structs): fields and field arrays; a class with its
   methods' table (`CallMethod` dispatched by the object); a number in its
   family (what it is as an integer; freed numbers reused, the last
-  first). A field of a null object is a fault, as is a variable read
-  before it's set.
+  first). A null object's fields are instance 0's (vJASS's `S(0).next`,
+  a list's head: element 0 of its arrays): one object per class
+  declaring the field, by the register's type, so a parent's field is
+  the same for its children; a method of a null object dispatched by its
+  class is a fault, as is a variable read before it's set.
 - **A debugger's** (format version 4): each function has its file (the
   build's name of it) and its variables' names; with `Vm::debug` on, the
   host's `Host::line` is told each statement (an op whose line isn't the

@@ -268,10 +268,20 @@ fn classes() -> Program {
             Op::FieldArray { d: 3, o: 2, a: 0, i: 5 },
             Op::Native { n: I2S, args: 3, d: 4 },
             Op::Native { n: PRINT, args: 4, d: NONE },
-            // The released object (number 0 now) at its old number: none.
+            // The released object (number 0 now) at its old number: none,
+            // whose field is instance 0's (vJASS's `Node(0).next`): set as
+            // a Node's, read as a Leaf's (the field Node's), the leaf.
             Op::Int { d: 3, v: 0 },
             Op::At { d: 6, family: 0, i: 3 },
             Op::Field { d: 6, o: 6, i: 0 },
+            Op::SetField { o: 6, i: 0, s: 1 },
+            Op::Cast { d: 2, s: 6, class: 1 },
+            Op::Field { d: 6, o: 2, i: 0 },
+            Op::Number { d: 3, o: 6 },
+            Op::Native { n: I2S, args: 3, d: 4 },
+            Op::Native { n: PRINT, args: 4, d: NONE },
+            // A method of none by its class: no class to have it.
+            Op::CallMethod { slot: 0, args: 2, d: 4 },
             Op::Return,
         ],
     );
@@ -300,8 +310,9 @@ fn objects_saved_as_they_wait_and_loaded() {
     let mut t = vm2.load(&mut r).unwrap().pop().unwrap();
     assert!(r.0.is_empty());
     let r = vm2.run(&mut t, &mut host, 1000);
-    // Number 1 given again; the leaf found by its number; a null's field.
-    assert_eq!(host.printed, ["leaf", "2", "1", "3"]);
+    // Number 1 given again; the leaf found by its number; instance 0's
+    // field; a null's method.
+    assert_eq!(host.printed, ["leaf", "2", "1", "3", "2"]);
     assert!(matches!(r, Outcome::Fault(Fault::Null { .. })), "{r:?}");
     // A save cut, or not of this program: refused.
     let vm3 = Vm::new(p, IEEE);

@@ -414,7 +414,8 @@ pub enum Fault {
     Unset { function: String, line: u32 },
     /// Code 7: divided by zero.
     DivisionByZero { function: String, line: u32 },
-    /// A field or method of a null object (code 6 to the game).
+    /// A method of a null object dispatched by its class (code 6 to the
+    /// game); its fields are instance 0's.
     Null { function: String, line: u32 },
     /// A value not of its register's kind: a program run unverified, or
     /// a host's native giving another type than it says.
@@ -509,6 +510,10 @@ pub struct Vm {
     pub leak_locals: Cell<bool>,
     /// A debugger's: [`Host::line`] told each statement.
     pub debug: Cell<bool>,
+    /// Instance 0 of each class (by the class declaring the field): what
+    /// a null object's fields are, as vJASS's `S(0).next` (its arrays'
+    /// element 0, a list's head). Made when first used.
+    zeros: RefCell<std::collections::HashMap<u32, Rc<Object>>>,
 }
 
 /// A family's objects by number (1 on; numbers given back given again,
@@ -565,7 +570,7 @@ impl Vm {
             }
         }
         let families = RefCell::new((0..program.families).map(|_| Family::default()).collect());
-        Vm { program, reals, globals: RefCell::new(values), arrays: RefCell::new(arrays), slots, initialized: Cell::new(false), families, leak_locals: Cell::new(false), debug: Cell::new(false) }
+        Vm { program, reals, globals: RefCell::new(values), arrays: RefCell::new(arrays), slots, initialized: Cell::new(false), families, leak_locals: Cell::new(false), debug: Cell::new(false), zeros: RefCell::default() }
     }
 
     /// A global's value (`Unset` before it's set).
@@ -634,6 +639,23 @@ impl Vm {
     }
 
     /// A new object of `class`, numbered in its family.
+    /// Instance 0 (a null object, of type `class`) whose field `i` (array
+    /// `i` with `array`) is read or set: the zero object of the class that
+    /// declares it, so a parent's field is the same for its children's.
+    fn zero(&self, class: u32, i: u16, array: bool) -> Rc<Object> {
+        let program = &*self.program;
+        let mut c = class;
+        while let Some(p) = program.classes[c as usize].parent {
+            let parent = &program.classes[p as usize];
+            if (i as usize) < if array { parent.arrays.len() } else { parent.fields.len() } {
+                c = p;
+            } else {
+                break;
+            }
+        }
+        self.zeros.borrow_mut().entry(c).or_insert_with(|| Rc::new(Object::new(program, c, 0))).clone()
+    }
+
     fn new_object(&self, class: u32) -> Rc<Object> {
         let program = &*self.program;
         let o = Rc::new(Object::new(program, class, 0));
@@ -740,6 +762,21 @@ impl Vm {
                 match regs.get($r as usize) {
                     Some(Value::Object(Some(o))) => o.clone(),
                     Some(Value::Object(None)) => return Err(Why::Null),
+                    Some(Value::Unset) => return Err(Why::Unset),
+                    _ => return Err(Why::Kind),
+                }
+            };
+        }
+        // The object whose field `i` (array `i`) is used: a null one's
+        // instance 0 of its register's class.
+        macro_rules! member_of {
+            ($r:expr, $i:expr, $array:expr) => {
+                match regs.get($r as usize) {
+                    Some(Value::Object(Some(o))) => o.clone(),
+                    Some(Value::Object(None)) => match func.regs.get($r as usize) {
+                        Some(Ty::Object(c)) => self.zero(*c, $i, $array),
+                        _ => return Err(Why::Kind),
+                    },
                     Some(Value::Unset) => return Err(Why::Unset),
                     _ => return Err(Why::Kind),
                 }
@@ -945,23 +982,23 @@ impl Vm {
             }
             Op::New { d, class } => put!(d, Value::Object(Some(self.new_object(class)))),
             Op::Field { d, o, i } => {
-                let o = object!(o);
+                let o = member_of!(o, i, false);
                 let v = o.fields.borrow().get(i as usize).cloned().ok_or(Why::Kind)?;
                 put!(d, v);
             }
             Op::SetField { o, i, s } => {
-                let (o, v) = (object!(o), get!(s));
+                let (o, v) = (member_of!(o, i, false), get!(s));
                 let ty = *program.classes[o.class as usize].fields.get(i as usize).ok_or(Why::Kind)?;
                 let old = std::mem::replace(o.fields.borrow_mut().get_mut(i as usize).ok_or(Why::Kind)?, v.clone());
                 hold(host, ty, &old, &v);
             }
             Op::FieldArray { d, o, a, i } => {
-                let (o, i) = (object!(o), int!(i));
+                let (o, i) = (member_of!(o, a, true), int!(i));
                 let v = o.arrays.borrow().get(a as usize).ok_or(Why::Kind)?.get(i);
                 put!(d, v);
             }
             Op::SetFieldArray { o, a, i, s } => {
-                let (o, i, v) = (object!(o), int!(i), get!(s));
+                let (o, i, v) = (member_of!(o, a, true), int!(i), get!(s));
                 let mut arrays = o.arrays.borrow_mut();
                 let array = arrays.get_mut(a as usize).ok_or(Why::Kind)?;
                 let ty = array.ty;
