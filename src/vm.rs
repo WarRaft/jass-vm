@@ -469,6 +469,11 @@ impl Thread {
         self.frames.first().map(|f| f.function)
     }
 
+    /// The function it's in (the innermost frame's).
+    pub fn running(&self) -> Option<u32> {
+        self.frames.last().map(|f| f.function)
+    }
+
     /// Its frames, the innermost first.
     pub fn frames<'a>(&'a self, program: &Program) -> Vec<FrameView<'a>> {
         let top = self.frames.len();
