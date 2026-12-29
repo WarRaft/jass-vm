@@ -125,9 +125,9 @@ fn arithmetic_jumps_and_calls() {
     code.extend(print_int(0, 3));
     // 0.5 + 0.5 == 1.0005 (under 0.001), != by bits.
     code.extend([
-        Op::Real { d: 2, v: 0.5f32.to_bits() },
+        Op::Real { d: 2, r: 0 },
         Op::Binary { op: Bin::AddR, d: 2, a: 2, b: 2 },
-        Op::Real { d: 4, v: 1.0005f32.to_bits() },
+        Op::Real { d: 4, r: 1 },
         Op::Binary { op: Bin::Eq(Cmp::Real), d: 5, a: 2, b: 4 },
         Op::JumpIfNot { c: 5, to: 0 },
         Op::Binary { op: Bin::Ne(Cmp::Real), d: 5, a: 2, b: 4 },
@@ -138,6 +138,7 @@ fn arithmetic_jumps_and_calls() {
     ]);
     let mut p = program(vec![fact, func("main", vec![], Ty::Nothing, vec![I, I, R, S, R, B], 6, code)]);
     p.strings.push(b"reals"[..].into());
+    p.reals = vec![[0, 5, 10], [1, 5, 10000]];
     let (h, r) = run(checked(p), 2);
     assert_eq!(r, Outcome::Done(Value::Unset));
     assert_eq!(h.printed, ["3628800", "-2147483648", "-3", "reals"]);
@@ -188,7 +189,7 @@ fn handles_held_by_variables_not_temporaries() {
         ],
     );
     let mut p = program(vec![take, main]);
-    p.globals = vec![Global { name: "g".into(), ty: H, array: false }, Global { name: "ga".into(), ty: H, array: true }];
+    p.globals = vec![Global { name: "g".into(), ty: H, array: false, size: 0 }, Global { name: "ga".into(), ty: H, array: true, size: 0 }];
     let p = checked(p);
     let u = 0x100001;
     for leak in [true, false] {
@@ -361,7 +362,7 @@ fn the_verifier_refuses() {
         assert!(e.contains(why), "{e} (wanted: {why})");
     };
     let main = |regs: Vec<Ty>, code| program(vec![func("main", vec![], Ty::Nothing, regs, 0, code)]);
-    refused(main(vec![I], vec![Op::Real { d: 0, v: 0 }, Op::Return]), "a Real into register 0");
+    refused(main(vec![I], vec![Op::Real { d: 0, r: 0 }, Op::Return]), "no real 0");
     refused(main(vec![I], vec![Op::Int { d: 1, v: 0 }, Op::Return]), "no register 1");
     refused(main(vec![I], vec![Op::Int { d: 0, v: 0 }]), "runs off its end");
     refused(main(vec![I], vec![Op::Jump { to: 5 }]), "no operation 5");

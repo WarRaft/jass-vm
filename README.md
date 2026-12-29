@@ -73,7 +73,7 @@ the game's VM (`[jass] vm`); wc3-build makes its programs
   declaring the field, by the register's type, so a parent's field is
   the same for its children; a method of a null object dispatched by its
   class is a fault, as is a variable read before it's set.
-- **A debugger's** (format version 4): each function has its file (the
+- **A debugger's**: each function has its file (the
   build's name of it) and its variables' names; with `Vm::debug` on, the
   host's `Host::line` is told each statement (an op whose line isn't the
   last op's of its frame, or a jump back to one), and `Thread::frames`

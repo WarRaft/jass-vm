@@ -7,7 +7,7 @@
 use crate::vm::{Bin, Class, Cmp, Function, Global, Native, Op, Program, Reg, Ty, Un};
 
 pub const MAGIC: &[u8; 4] = b"JVM\0";
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 struct W(Vec<u8>);
 
@@ -89,7 +89,7 @@ fn op(w: &mut W, op: &Op) {
     let r = |x: Reg| x as u32;
     let (n, args): (u8, Vec<u32>) = match *op {
         Op::Int { d, v } => (0, vec![r(d), v as u32]),
-        Op::Real { d, v } => (1, vec![r(d), v]),
+        Op::Real { d, r: i } => (1, vec![r(d), i]),
         Op::Bool { d, v } => (2, vec![r(d), v as u32]),
         Op::Str { d, s } => (3, vec![r(d), s]),
         Op::Null { d } => (4, vec![r(d)]),
@@ -133,6 +133,8 @@ impl Program {
         w.u32(VERSION);
         w.u32(self.strings.len() as u32);
         self.strings.iter().for_each(|s| w.bytes(s));
+        w.u32(self.reals.len() as u32);
+        self.reals.iter().flatten().for_each(|&v| w.u32(v as u32));
         w.u32(self.natives.len() as u32);
         for n in &self.natives {
             w.str(&n.name);
@@ -144,6 +146,7 @@ impl Program {
             w.str(&g.name);
             w.ty(g.ty);
             w.u8(g.array as u8);
+            w.u32(g.size);
         }
         w.u32(self.classes.len() as u32);
         for c in &self.classes {
@@ -156,6 +159,7 @@ impl Program {
             w.u32s(&c.methods);
         }
         w.u32(self.families);
+        w.u32(self.array_size);
         w.u32(self.functions.len() as u32);
         for f in &self.functions {
             w.str(&f.name);
@@ -192,10 +196,13 @@ impl Program {
             p.strings.push(r.bytes()?.into());
         }
         for _ in 0..r.u32()? {
+            p.reals.push([r.u32()? as i32, r.u32()? as i32, r.u32()? as i32]);
+        }
+        for _ in 0..r.u32()? {
             p.natives.push(Native { name: r.str()?, params: r.tys()?, returns: r.ty()? });
         }
         for _ in 0..r.u32()? {
-            p.globals.push(Global { name: r.str()?, ty: r.ty()?, array: r.u8()? != 0 });
+            p.globals.push(Global { name: r.str()?, ty: r.ty()?, array: r.u8()? != 0, size: r.u32()? });
         }
         for _ in 0..r.u32()? {
             let name = r.str()?;
@@ -203,6 +210,7 @@ impl Program {
             p.classes.push(Class { name, parent, family: r.u32()?, type_id: r.u32()? as i32, fields: r.tys()?, arrays: r.tys()?, methods: r.u32s()? });
         }
         p.families = r.u32()?;
+        p.array_size = r.u32()?;
         for _ in 0..r.u32()? {
             let (name, params, returns, regs) = (r.str()?, r.tys()?, r.ty()?, r.tys()?);
             let vars = u16::try_from(r.u32()?).map_err(|_| format!("{name}: too many variables"))?;
@@ -286,7 +294,7 @@ impl<'a> R<'a> {
     fn op(&mut self) -> Result<Op, String> {
         Ok(match self.u8()? {
             0 => Op::Int { d: self.reg()?, v: self.u32()? as i32 },
-            1 => Op::Real { d: self.reg()?, v: self.u32()? },
+            1 => Op::Real { d: self.reg()?, r: self.u32()? },
             2 => Op::Bool { d: self.reg()?, v: self.u32()? != 0 },
             3 => Op::Str { d: self.reg()?, s: self.u32()? },
             4 => Op::Null { d: self.reg()? },

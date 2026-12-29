@@ -186,8 +186,8 @@ pub enum Bin {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
     Int { d: Reg, v: i32 },
-    /// Its bits.
-    Real { d: Reg, v: u32 },
+    /// A real of the program's ([`Program::reals`]).
+    Real { d: Reg, r: u32 },
     Bool { d: Reg, v: bool },
     /// A string of the program's.
     Str { d: Reg, s: u32 },
@@ -294,6 +294,9 @@ pub struct Global {
     pub name: String,
     pub ty: Ty,
     pub array: bool,
+    /// An array's elements as it was declared (`integer array a[20000]`),
+    /// 0 without: it has [`Program::array_size`], or these when more.
+    pub size: u32,
 }
 
 #[derive(Debug, Default)]
@@ -302,12 +305,21 @@ pub struct Program {
     pub natives: Vec<Native>,
     pub globals: Vec<Global>,
     pub strings: Vec<Rc<[u8]>>,
+    /// The literals of reals, as the game's lexer reads one (Game.dll
+    /// 0x6F466690, `JassLex_Real`): the integer part's digits, the
+    /// fraction's and 10 to the fraction's length, integers that wrap; the
+    /// real is `int + fraction / power` in the machine's arithmetic
+    /// ([`Reals`]: `0.49999997` is 0.5 to the game).
+    pub reals: Vec<[i32; 3]>,
     /// The function setting the globals that have a value (in their
     /// order).
     pub init: u32,
     pub classes: Vec<Class>,
     /// How many families the classes make.
     pub families: u32,
+    /// An array's elements (`[build] array_size=`); 0: the game's
+    /// ([`ARRAY_SIZE`]).
+    pub array_size: u32,
     /// The game's script for a map with this program and no `war3map.j`
     /// (`[build] script=jvm`): its declarations only (types, natives,
     /// globals, functions with no bodies), what the game's compiler is
@@ -319,6 +331,12 @@ pub struct Program {
 impl Program {
     pub fn function(&self, name: &str) -> Option<u32> {
         self.functions.iter().position(|f| f.name == name).map(|i| i as u32)
+    }
+
+    /// The elements of an array declared with `size` (0: without one): a
+    /// place past them reads as zero and isn't set.
+    pub fn places(&self, size: u32) -> u32 {
+        size.max(if self.array_size == 0 { ARRAY_SIZE } else { self.array_size })
     }
 }
 
@@ -341,9 +359,10 @@ pub const IEEE: Reals = Reals {
     from_int: |v| (v as i32 as f32).to_bits(),
 };
 
-/// The game's arrays: 8192 elements (JASS_MAX_ARRAY_SIZE), each read
-/// before it's set its type's zero; past the end read as zero, set not.
-pub const ARRAY_SIZE: i32 = 8192;
+/// The game's arrays: 8192 elements (JASS_MAX_ARRAY_SIZE; a program may
+/// have more, [`Program::places`]), each read before it's set its type's
+/// zero; past the end read as zero, set not.
+pub const ARRAY_SIZE: u32 = 8192;
 
 #[derive(Debug, Clone)]
 pub struct Array {
@@ -363,12 +382,9 @@ impl Array {
         self.elems.get(i as usize).cloned().unwrap_or_else(|| self.ty.zero())
     }
 
-    /// The value it held, if it was set.
-    fn set(&mut self, i: i32, v: Value) -> Option<Value> {
-        if !(0..ARRAY_SIZE).contains(&i) {
-            return None;
-        }
-        let i = i as usize;
+    /// Its element set, if it's one of its `places`: the value it held.
+    fn set(&mut self, i: i32, v: Value, places: u32) -> Option<Value> {
+        let i = usize::try_from(i).ok().filter(|&i| i < places as usize)?;
         if self.elems.len() <= i {
             self.elems.resize(i + 1, self.ty.zero());
         }
@@ -501,6 +517,8 @@ impl Thread {
 pub struct Vm {
     pub program: Rc<Program>,
     pub reals: Reals,
+    /// The program's reals ([`Program::reals`]), worked out.
+    literals: Vec<u32>,
     globals: RefCell<Vec<Value>>,
     arrays: RefCell<Vec<Array>>,
     /// Global index → its array's or value's index.
@@ -575,7 +593,9 @@ impl Vm {
             }
         }
         let families = RefCell::new((0..program.families).map(|_| Family::default()).collect());
-        Vm { program, reals, globals: RefCell::new(values), arrays: RefCell::new(arrays), slots, initialized: Cell::new(false), families, leak_locals: Cell::new(false), debug: Cell::new(false), zeros: RefCell::default() }
+        let int = |v: i32| (reals.from_int)(v as u32);
+        let literals = program.reals.iter().map(|&[i, f, p]| (reals.add)(int(i), (reals.div)(int(f), int(p)))).collect();
+        Vm { program, reals, literals, globals: RefCell::new(values), arrays: RefCell::new(arrays), slots, initialized: Cell::new(false), families, leak_locals: Cell::new(false), debug: Cell::new(false), zeros: RefCell::default() }
     }
 
     /// A global's value (`Unset` before it's set).
@@ -817,7 +837,7 @@ impl Vm {
         }
         match op {
             Op::Int { d, v } => put!(d, Value::Int(v)),
-            Op::Real { d, v } => put!(d, Value::Real(v)),
+            Op::Real { d, r } => put!(d, Value::Real(*self.literals.get(r as usize).ok_or(Why::Kind)?)),
             Op::Bool { d, v } => put!(d, Value::Bool(v)),
             Op::Str { d, s } => put!(d, Value::Str(Some(program.strings.get(s as usize).ok_or(Why::Kind)?.clone()))),
             Op::Null { d } => put!(d, func.regs.get(d as usize).ok_or(Why::Kind)?.zero()),
@@ -844,7 +864,7 @@ impl Vm {
             }
             Op::SetGlobalArray { g, i, s } => {
                 let (i, v) = (int!(i), get!(s));
-                let old = self.arrays.borrow_mut()[self.slots[g as usize] as usize].set(i, v.clone());
+                let old = self.arrays.borrow_mut()[self.slots[g as usize] as usize].set(i, v.clone(), self.program.places(self.program.globals[g as usize].size));
                 if let Some(old) = old {
                     hold(host, program.globals[g as usize].ty, &old, &v);
                 }
@@ -858,7 +878,7 @@ impl Vm {
                 let (i, v) = (int!(i), get!(s));
                 let array = arrays.get_mut(a as usize).ok_or(Why::Kind)?;
                 let ty = array.ty;
-                if let Some(old) = array.set(i, v.clone()) {
+                if let Some(old) = array.set(i, v.clone(), self.program.places(0)) {
                     hold(host, ty, &old, &v);
                 }
             }
@@ -1007,7 +1027,7 @@ impl Vm {
                 let mut arrays = o.arrays.borrow_mut();
                 let array = arrays.get_mut(a as usize).ok_or(Why::Kind)?;
                 let ty = array.ty;
-                if let Some(old) = array.set(i, v.clone()) {
+                if let Some(old) = array.set(i, v.clone(), self.program.places(0)) {
                     hold(host, ty, &old, &v);
                 }
             }

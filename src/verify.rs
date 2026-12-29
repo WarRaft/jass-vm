@@ -184,7 +184,12 @@ fn check(p: &Program, f: &Function, op: Op) -> Result<(), String> {
     };
     match op {
         Op::Int { d, .. } => into(d, Ty::Int),
-        Op::Real { d, .. } => into(d, Ty::Real),
+        Op::Real { d, r } => {
+            if r as usize >= p.reals.len() {
+                return Err(format!("no real {r}"));
+            }
+            into(d, Ty::Real)
+        }
         Op::Bool { d, .. } => into(d, Ty::Bool),
         Op::Str { d, s } => {
             if s as usize >= p.strings.len() {
