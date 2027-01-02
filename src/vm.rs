@@ -402,11 +402,28 @@ pub enum Stop {
     Abort,
 }
 
+/// A hash of where a thread is: its functions and their ops, the first call
+/// to the last (the same in every game of one script).
+fn place(calls: impl Iterator<Item = (u32, u32)>) -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    for b in calls.flat_map(|(f, pc)| [f, pc]).flat_map(u32::to_le_bytes) {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 /// The game, as the VM sees it.
 pub trait Host {
     /// Native `n` of the program called with `args` (each of its
     /// parameter's type); its value of its type (`Unset` for nothing).
     fn native(&mut self, vm: &Vm, n: u32, args: Vec<Value>) -> Result<Value, Stop>;
+    /// Whether native `n` is to be told where in the script it's called
+    /// ([`Host::called_at`]).
+    fn asks_place(&self, _vm: &Vm, _n: u32) -> bool {
+        false
+    }
+    /// The place the native called next is called at (a hash of its thread's calls: the same in every game of one script).
+    fn called_at(&mut self, _place: u32) {}
     /// Function `f` (taking nothing) run as `ExecuteFunc` runs it: a
     /// thread of its own, with its caller's event responses, run till it
     /// ends or waits (then the caller goes on; it goes on later, as any
@@ -748,7 +765,7 @@ impl Vm {
     /// One operation of `t`: how the run ends, if it does.
     fn step(&self, t: &mut Thread, host: &mut dyn Host) -> Result<Option<Outcome>, Why> {
         let program = &*self.program;
-        let Some(frame) = t.frames.last_mut() else { return Ok(Some(Outcome::Done(Value::Unset))) };
+        let Some((frame, callers)) = t.frames.split_last_mut() else { return Ok(Some(Outcome::Done(Value::Unset))) };
         let func = &program.functions[frame.function as usize];
         let pc = frame.pc as usize;
         let Some(&op) = func.code.get(pc) else { return Err(Why::Kind) };
@@ -988,6 +1005,9 @@ impl Vm {
                 let native = program.natives.get(n as usize).ok_or(Why::Kind)?;
                 let a = args!(args, native.params.len());
                 let returns = native.returns;
+                if host.asks_place(self, n) {
+                    host.called_at(place(callers.iter().map(|f| (f.function, f.pc)).chain([(frame.function, *frame_pc)])));
+                }
                 let (v, out) = match host.native(self, n, a) {
                     Ok(v) => (v, None),
                     Err(Stop::Sleep(v)) => (v, Some(Outcome::Slept)),
